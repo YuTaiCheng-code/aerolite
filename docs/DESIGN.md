@@ -1,8 +1,14 @@
 # Aerolite Design Notes
 
-## Goal and non-goals
+## Goal and two-engine architecture
 
-Aerolite targets numeric/algorithmic Lua workloads where ahead-of-time specialization can beat LuaJIT's trace JIT. It is a whole-program compiler, not a bytecode VM: the compiler is free to specialize based on inferred types, table shapes, call graph, and loop structure. Non-goal for 0.1 is complete Lua standard-library or dynamic-feature parity; see `COMPATIBILITY.md`.
+Aerolite 0.2 provides complete Lua 5.3.6 compatibility and a performance-oriented native compiler behind one CLI:
+
+- **Fast AOT engine (`--mode fast`)** targets numeric/algorithmic Lua workloads where ahead-of-time specialization can beat LuaJIT's trace JIT. It is a whole-program compiler (Python front end → C++17) rather than a bytecode VM, specializing on inferred types, table shapes, call graph, and loop structure. Its supported subset and trade-offs are documented in `COMPATIBILITY.md`.
+- **Standard engine (`--mode standard`)** compiles unmodified official Lua 5.3.6 source (`vendor/lua-5.3.6/`) into every executable together with the embedded user script. `compiler/stdgen.py` generates a small C++ wrapper (create state → `luaL_openlibs` → install `arg` → `luaL_loadbufferx` → `lua_pcall`). This supplies the complete language and standard library, real GC, coroutines, patterns, modules, debug library, and reference error behavior.
+- **`auto` mode (default)** tries the fast front end and compatibility scan (`stdgen.fast_mode_compatible`) first; if the program fails fast compilation or references a global/library path outside the fast subset, it builds with the standard engine instead. `aero build -v` reports which path was taken and why.
+
+The rest of this document describes the fast AOT engine and runtime; the standard path simply links `vendor/lua-5.3.6/src` C objects (cached under `.build_cache/lua53/<compiler-target>/`) and the generated wrapper.
 
 ## Pipeline
 
@@ -54,7 +60,7 @@ Header-only C++17. Main pieces:
 
 ## Benchmark interpretation
 
-- All five benchmark binaries are compiled once by `benchmarks/bench.py` with default `aero build` flags and timed as subprocesses (includes process startup). Medians over 5 measured runs after one warm-up are reported; stdout is compared byte-for-byte against LuaJIT.
+- All five benchmark binaries are compiled once by `benchmarks/bench.py` with explicit `--mode fast` and native `-O3 -march=native` flags and timed as subprocesses (includes process startup). Medians over 5 measured runs after one warm-up are reported; stdout is compared byte-for-byte against LuaJIT.
 - fannkuchredux (integer array permutation/search) benefits from unboxed int arrays, swap fast path, and `AERO_NO_VEC`.
 - spectralnorm (floating matrix-vector products) benefits from typed double arrays and loop vectorization/reassociation; relatively short run time makes startup noise more visible.
 - nbody benefits from record shapes, typed fields, and float inlining/vectorization.

@@ -1,9 +1,22 @@
-PASS arithmetic.lua
-PASS control.lua
-PASS errors.lua
-PASS functions.lua
-PASS meta.lua
-PASS strings.lua
-PASS tables.lua
+PASS [fast] tests/cases/arithmetic.lua
+PASS [fast] tests/cases/control.lua
+PASS [fast] tests/cases/errors.lua
+PASS [fast] tests/cases/functions.lua
+PASS [fast] tests/cases/meta.lua
+PASS [fast] tests/cases/strings.lua
+PASS [fast] tests/cases/tables.lua
+PASS [standard] tests/cases/arithmetic.lua
+PASS [standard] tests/cases/control.lua
+PASS [standard] tests/cases/errors.lua
+PASS [standard] tests/cases/functions.lua
+PASS [standard] tests/cases/meta.lua
+PASS [standard] tests/cases/strings.lua
+PASS [standard] tests/cases/tables.lua
+PASS [auto] tests/cases_std/auto_fallback.lua
+PASS [auto] tests/cases_std/platform.lua
+PASS [auto] tests/cases_std/stdlib.lua
+PASS [standard] tests/cases_std/auto_fallback.lua
+PASS [standard] tests/cases_std/platform.lua
+PASS [standard] tests/cases_std/stdlib.lua
 
-7/7 passed
+20/20 passed

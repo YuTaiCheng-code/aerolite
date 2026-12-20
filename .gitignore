@@ -6,3 +6,4 @@ a.out
 *.aero.cpp
 *.aero.bin
 dist/aerolite-*/
+.build_cache/

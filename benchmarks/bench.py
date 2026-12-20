@@ -38,7 +38,7 @@ def main():
     for name, arg in CASES:
         src = os.path.join(BENCH, name + ".lua")
         exe = os.path.join(tmp, name)
-        subprocess.run([sys.executable, "-m", "compiler.cli", "build", src, "-o", exe], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, "-m", "compiler.cli", "build", src, "-o", exe, "--mode", "fast"], cwd=ROOT, check=True)
         # correctness
         _, a_out = timed([exe, arg])
         _, j_out = timed([ns.luajit, src, arg])
@@ -65,7 +65,7 @@ def main():
     geo = 1.0
     for r in results: geo *= r["speedup_median"]
     geo = geo ** (1.0 / len(results))
-    payload = {"cpu_count": os.cpu_count(), "engine": "aero 0.1", "results": results, "geomean_speedup_median": geo}
+    payload = {"cpu_count": os.cpu_count(), "engine": "aero 0.2 (fast AOT mode)", "results": results, "geomean_speedup_median": geo}
     with open(ns.out, "w") as f: json.dump(payload, f, indent=2)
     lines = ["# Aerolite vs LuaJIT 2.1 benchmark results", "",
              f"Host logical CPUs: {os.cpu_count()} · rounds per benchmark: {ns.rounds} (after {ns.warmup} warm-up)",

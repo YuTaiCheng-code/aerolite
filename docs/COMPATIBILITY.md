@@ -1,33 +1,70 @@
-# Aerolite 0.1 Compatibility Matrix
+# Aerolite 0.2 Compatibility
 
-Aerolite implements a pragmatic Lua 5.3 subset aimed at algorithmic/numeric programs. The test suite (`tests/cases/*.lua`) is the authoritative regression contract and compares output with `lua5.3`.
+Aerolite 0.2 has two engines selected with `--mode`:
 
-## Supported
+| Mode | Engine | Language / library coverage | Purpose |
+|---|---|---|---|
+| `standard` (`--std`) | Official Lua 5.3.6, vendored unmodified and embedded in the executable | **Complete Lua 5.3 language and complete standard library** | Strict standard compliance; full Lua programs |
+| `auto` (default) | Fast AOT when the program fits the fast subset, otherwise official Lua 5.3.6 | Full for fallback programs; fast-subset trade-offs for fast-path programs | Convenience default that keeps benchmark workloads on the fast native path |
+| `fast` | Aerolite native AOT compiler (`compiler/*.py` → C++17) | Performance-oriented Lua 5.3 subset; see fast-mode section below | Benchmarks and numeric/algorithmic kernels ≥2x LuaJIT |
+
+## Standard mode (`--mode standard` / `--std`)
+
+The generated executable embeds the user script as source and links the unmodified official Lua 5.3.6 VM (`vendor/lua-5.3.6/src`, MIT license, see `THIRD_PARTY.md`). At startup it calls `luaL_newstate()`, `luaL_openlibs()`, installs the global `arg` table, loads the source with `luaL_loadbufferx(..., "t")` and runs it with `lua_pcall`. Therefore the implementation is, feature for feature, the reference Lua 5.3.6 implementation:
+
+- **Complete language:** all value types (`nil`, boolean, 64-bit integer, 64-bit float, string, table, function/Lua closure, thread/coroutine, userdata), all operators and coercions, metatables with all metamethods, lexical closures/upvalues, varargs, multiple returns, proper tail calls, `goto`/labels, coroutines (`resume`/`yield`/`wrap`/`running`/`isyieldable`/`status`), long brackets/comments, hex floats, integer division `//`, bitwise operators.
+- **Complete standard library:**
+  - Basic: `assert`, `collectgarbage`, `dofile`, `error`, `getmetatable`, `ipairs`, `load`, `loadfile`, `next`, `pairs`, `pcall`, `print`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`, `tostring`, `type`, `xpcall`, `_G`, `_VERSION`.
+  - `coroutine`: `create`, `isyieldable`, `resume`, `running`, `status`, `wrap`, `yield`.
+  - `string`: full pattern matching (`find`, `match`, `gmatch`, `gsub`) with classes, captures, anchors, `%b`, `%f`, back-references; `byte`, `char`, `dump`, `format`, `len`, `lower`, `rep`, `reverse`, `sub`, `upper`, `pack`, `unpack`, `packsize` (binary packing).
+  - `table`: `concat`, `insert`, `move`, `pack`, `remove`, `sort` (with comparator), `unpack`.
+  - `math`: all functions including `random`/`randomseed`, `tointeger`, `type`, `maxinteger`, `mininteger`, `ult`, `modf`, `fmod`, `log` with base, trig/hyperbolic, `deg`/`rad`, `floor`/`ceil`, `abs`, `max`/`min`, `sqrt`.
+  - `io`: `close`, `flush`, `input`, `lines`, `open`, `output`, `popen`, `read`, `tmpfile`, `type`, `write`; full file methods (`read` with `*n`/`*a`/`*l`/`*L`/byte counts, `write`, `lines`, `seek`, `setvbuf`, `flush`, `close`).
+  - `os`: `clock`, `date` (incl. `*t`, `!` UTC), `difftime`, `execute`, `exit`, `getenv`, `remove`, `rename`, `setlocale`, `time`, `tmpname`.
+  - `utf8`: `char`, `charpattern`, `codepoint`, `codes`, `len`, `offset`.
+  - `package`: `config`, `cpath`, `loaded`, `loadlib`, `path`, `preload`, `searchers`, `searchpath`, plus `require`.
+  - `debug`: `debug`, `gethook`, `getinfo`, `getlocal`, `getmetatable`, `getregistry`, `getupvalue`, `getuservalue`, `sethook`, `setlocal`, `setmetatable`, `setupvalue`, `setuservalue`, `traceback`, `upvalueid`, `upvaluejoin`.
+- **Runtime behavior:** real incremental/generational GC (`collectgarbage`), weak tables, finalizers (`__gc`), full error messages with `chunk:line:` locations, stack overflow/recursion limits, bytecode dump/load (`string.dump`, `load` mode `"b"`), `load` with custom environment.
+- **Argument table convention:** `arg[0]` is the executable path (`argv[0]`), `arg[1..argc-1]` are user arguments, `arg.n = argc`. Unlike the standalone `lua` CLI there is no script-path element, because the script is embedded at build time.
+- **Error reporting:** uncaught compile/runtime errors print `aero: compile error: ...` / `aero: runtime error: ...` to stderr and exit with status 1, matching the general behavior of the fast wrapper.
+
+Validation: the official Lua test suite is published up to 5.3.4 for the 5.3 series. Running it (with `_U=true`, basic/user tests) via a standard-mode executable produced `final OK !!!` across all 24 files (`docs/official_suite.log`). The local regression suite additionally runs full-feature scripts (`tests/cases_std/*.lua`) in both `auto` and `standard` modes against system Lua 5.3.6 stdout/exit status (all 20 checks pass; `docs/test_run.log`).
+
+## Auto mode boundaries
+
+`auto` first runs the fast front end. It falls back to `standard` when:
+
+1. the fast lexer/parser/codegen rejects the program (for example `goto`, labels, `//` in unsupported positions, bitwise ops, `collectgarbage` syntax forms, etc.), or
+2. the AST compatibility scan finds a global, library function, or method whose fast implementation is missing or only a subset of Lua behavior. `compiler/stdgen.py` lists these (`UNSUPPORTED_GLOBALS`, `UNSUPPORTED_NATIVE_PATHS`): `coroutine`, `utf8`, `package`, `debug`, `require`, `load`, `loadfile`, `dofile`, `xpcall`, `rawlen`, `setmetatable`, `getmetatable`, `_G`, `_VERSION`, `collectgarbage`; `string.find/gsub/match/gmatch`; `math.random/randomseed/tointeger/type`.
+
+A program that stays inside the fast subset is run by the native AOT engine, which may keep fast-path semantic trade-offs listed below (no GC, relaxed FP association, different error wording, bounds errors on typed arrays, no `_G`/`_VERSION`). If **every** program must follow reference Lua 5.3.6 semantics exactly, use `--mode standard`; `auto` is a hybrid tuned to preserve benchmark speed while accepting full-Lua programs. `--std`/`--mode standard` is the authoritative complete-Lua mode.
+
+## Fast mode (`--mode fast`)
+
+The fast engine is the original 0.1 compiler: a Python front end (lexer, recursive-descent parser, scope resolver, type/shape inference) emits C++17 with static functions and an arena-based header-only runtime. See `DESIGN.md`. Its supported subset (authoritative regression cases in `tests/cases/*.lua`, also verified against Lua 5.3.6 in standard mode):
 
 - Values: `nil`, booleans, integers (64-bit), doubles, strings, tables, functions.
-- Lexing: decimal/hex integers, floats (incl. exponents), short/long strings, `--` and `--[[ ]]` comments.
-- Statements: `local`, assignments (including multiple targets and swaps), `local function` / `function`, `do`, `while`, `repeat ... until`, numeric `for` (positive/negative/non-unit steps), generic `for` with `pairs`/`ipairs`, `if/elseif/else`, `return`, `break`, call statements.
-- Expressions: arithmetic (`+ - * / // % ^`), bitwise (`& | ~ << >>`), comparisons, `and`/`or`/`not`, concatenation, length `#`, table constructors (array/record/hash fields, mixed), indexing, calls, method calls (`obj:name(...)` syntax), anonymous functions, varargs `...`, multiple returns.
-- Functions: recursion, lexical closures/upvalues, multiple returns, varargs + `select`, last-argument expansion (`f(g())`, `print(string.find(...))`), tail forwarding via `return select(...)`/`unpack(...)` (dynamic `ArgsVec` return ABI).
-- Tables: dense arrays 1..n, string-keyed fields/records, integer/string/bool/hash keys, `#`, `table.insert/remove/concat/sort/unpack/pack`, `pairs`/`ipairs`/`next`.
-- Strings: `len/#`, `sub`, `upper`, `lower`, `reverse`, `rep`, `byte`, `char`, `format` (subset of `%d %f %g %s %x %q`-style formatting), plain `find`, plain `gsub` (returns replaced string, count). In 0.1 `find`/`gsub` do not implement Lua pattern classes/captures.
+- Lexing: decimal/hex integers, floats, short/long strings, comments.
+- Statements: `local`, assignments including multiple targets/swaps, `local function`/`function`, `do`, `while`, `repeat ... until`, numeric `for` (positive/negative/non-unit steps), generic `for` over `pairs`/`ipairs`, `if/elseif/else`, `return`, `break`, calls.
+- Expressions/operators: `+ - * / // % ^`, `& | ~ << >>`, comparisons, `and`/`or`/`not`, concatenation, `#`, table constructors, indexing, calls, method-call syntax, anonymous functions, varargs/`select`, multiple returns, last-argument expansion.
+- Functions: recursion, lexical closures/upvalues, multiple returns, varargs, dynamic multi-return ABI (`ArgsVec` for tail forwarding).
+- Tables: dense arrays 1..n, string-keyed fields/records, integer/string/bool/hash keys, `#`, `table.insert/remove/concat/sort/unpack/pack`, `pairs`/`ipairs`/`next`, plus arithmetic/comparison/`__index`/`__tostring` metamethods.
+- Strings: `len/#`, `sub`, `upper`, `lower`, `reverse`, `rep`, `byte`, `char`, `format` (common specifiers subset).
 - Math: `sqrt sin cos tan asin acos atan exp log log10 sinh cosh tanh log2 log1p expm1 cbrt floor ceil abs max min pow fmod atan2 modf mod`.
-- IO/OS: `print`, `io.write`, `arg` table, `os.clock`, `os.time`.
-- Errors/protection: `error`, `assert`, `pcall`, custom `function` errors, numeric coercion for arithmetic strings, `type`, `tostring`, `tonumber`, `rawget`, `rawset`, `rawequal`, `getmetatable`, `setmetatable`.
-- Metatables: arithmetic metamethods (`__add __sub __mul __div __mod __pow __unm __idiv`), comparisons (`__eq __lt __le`, reversed `__lt` for `<=`), `__index` (table or function), `__tostring`. Fast static paths may bypass metatables when types are statically proven; table/record values with metatables use dynamic dispatch.
+- I/O and OS: `print`, `io.write`, `arg`, `os.clock`, `os.time`.
 
-## Not supported / known differences
+Known fast-mode differences from standard Lua:
 
-- No coroutines (`coroutine.*`), `goto`/labels, `yield`.
-- No `load`, `loadstring`, `loadfile`, `dofile`, `require`, modules/packages.
-- No `debug.*`, `string.dump`, `string.match/gmatch`, `string.pack/unpack`, UTF-8 library, `os` beyond clock/time, `io` beyond write.
-- No userdata, threads, weak tables, finalizers/`__gc`.
-- `string.find`/`string.gsub` are plain substring operations (no Lua patterns/anchors/captures); `string.format` covers common specifiers only. `string.gsub` returns `(newstring, count)` but no pattern-driven replacement functions.
-- `math.type`/`math.tointeger` are placeholders; `__mod`, etc. may not match all Lua 5.3 type-error messages.
-- `pcall` error messages omit the `file:line:` prefix; errors from typed bounds checks may differ in wording from Lua.
-- Memory is never collected (arena); `collectgarbage` is a stub returning 0. Programs with unbounded allocation growth are not suited.
-- `array index out of bounds` errors on typed-array hot paths instead of returning nil for out-of-range reads.
-- Numeric formatting follows LuaJIT-style minimal formatting (`1024.0` prints as `1024`); system Lua 5.3 prints `1024.0`. Tests use `string.format` where float formatting must match across versions.
-- Associative float reassociation is on by default; use `--strict-fp` for strict association. `mandelbrot`'s FMA peephole is part of the numeric codegen path.
-- `AERO_NO_VEC` only takes effect on GCC; Clang/Zig cross builds run without that attribute.
-- Cross-compiled binaries built with Zig currently require `--no-openmp` (no OpenMP runtime bundled); single-threaded code is still fully functional.
+- No coroutines, `goto`/labels, full Lua patterns (`find`/`gsub` are plain substring operations), `string.match/gmatch/pack/unpack`, UTF-8, `debug`, modules/`require`/`load`, userdata/threads, weak tables/finalizers. Use `standard`/`auto` fallback for these.
+- No GC in fast mode: arena allocation with a 4 MiB block size, never freed; `collectgarbage` is unsupported. Unbounded allocation growth is not suitable.
+- Associative float reassociation is on by default (`--strict-fp` disables); contraction is enabled only for programs without FP comparisons plus a targeted FMA peephole.
+- Numeric formatting follows LuaJIT-style minimal formatting (`1024.0` prints `1024`); system Lua 5.3 prints `1024.0`. Tests use `string.format` where float formatting must match.
+- `pcall` error messages omit the `file:line:` prefix; typed-array bounds checks raise errors on out-of-range reads instead of returning `nil`; some type-error message wording differs.
+- Reference errors/limitations in niche cases may exist; the fast path is a performance subset, not a drop-in semantic replacement. Use `--mode standard` for strict compliance.
+
+## Cross-compilation notes
+
+- `--cc zig --target aarch64-linux-musl` works in both fast mode (pass `--no-openmp`) and standard mode. Standard mode needs no OpenMP and links only the Lua C objects plus a small C++ wrapper.
+- Standard-mode Windows target: `--cc zig --target x86_64-windows-gnu --mode standard`; the first build compiles the Lua C objects into `.build_cache/` (several minutes), later builds reuse them.
+- `--target` is translated to Zig's single-dash `-target` flag.
+- `--mode standard` never enables `-fassociative-math`, `-ffp-contract=fast` or OpenMP, so behavior is that of reference Lua.

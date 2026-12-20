@@ -1,24 +1,32 @@
 # Aerolite (`aero`)
 
-Aerolite is a research/AOT Lua implementation that compiles Lua source to C++17 and then to a standalone native executable. It combines a Python front end (lexer, recursive-descent parser, scope resolver, shape/type inference) with a generated C++17 program and a compact native runtime.
+Aerolite is a Lua 5.3 implementation with two execution engines behind one CLI:
 
-The primary goal is **performance**: on the five Computer Language Benchmarks Game workloads below, the generated x86-64 binaries are **2.11x–9.87x faster than LuaJIT 2.1** on the test host, with byte-identical stdout.
+1. **`standard` — complete, standard-compliant Lua 5.3.6.** Unmodified official Lua 5.3.6 source (`vendor/lua-5.3.6/`) is compiled into every generated executable together with the embedded user program. The complete language (coroutines, `goto`, full patterns, full metatables, real GC, weak tables, `__gc`) and full standard library (`string`, `table`, `math`, `io`, `os`, `coroutine`, `debug`, `utf8`, `package`/`require`, `load`/`loadfile`/`dofile`, `string.dump`/bytecode loading) are available.
+2. **`fast` — Aerolite's native AOT compiler.** A Python front end (lexer, parser, resolver, shape/type inference) compiles Lua source to C++17, specializing numeric loops, records, typed arrays and closures. On five Computer Language Benchmarks Game workloads the native binaries are **2.11x–9.87x faster than LuaJIT 2.1** with byte-identical stdout. It supports the performance-oriented Lua 5.3 subset documented in [Compatibility](docs/COMPATIBILITY.md).
 
-> Status: 0.1.0 — usable for the supported Lua 5.3 subset and benchmark/kernel workloads. It is not a complete drop-in replacement for LuaJIT yet; see [Compatibility](docs/COMPATIBILITY.md).
+`auto` (default) tries the fast AOT path first and automatically switches to the embedded official Lua 5.3.6 engine when the source fails fast parsing or uses features outside the fast subset. Use `--mode standard` when strict Lua 5.3 semantics are required in every case (the fast path intentionally makes documented trade-offs such as arena allocation without GC and relaxed floating-point association).
+
+> Status: **0.2.0** — complete Lua 5.3.6 standard mode + full standard library, auto fallback, and the 0.1 native fast path retained. See [Compatibility](docs/COMPATIBILITY.md) for the exact boundaries of each mode.
 
 ## Quick start
 
 ```bash
 cd aerolite
 ./bin/aero version
-./bin/aero run examples/hello.lua
-./bin/aero build examples/hello.lua -o hello
-./hello
-./bin/aero cpp examples/hello.lua | head          # inspect generated C++
-./bin/aero infer benchmarks/lua/nbody.lua        # print inferred signatures
+./bin/aero run examples/hello.lua                        # auto (fast for this file)
+./bin/aero run examples/hello.lua --std                  # strict Lua 5.3.6 standard mode
+./bin/aero run examples/standard_demo.lua --std          # goto + coroutine + patterns + utf8 + pack
+./bin/aero build script.lua -o script                    # auto: fast if supported, else standard
+./bin/aero build script.lua -o script --mode standard    # force complete standard engine
+./bin/aero build benchmarks/lua/nbody.lua -o nbody --mode fast
+./bin/aero cpp examples/hello.lua | head                 # inspect fast-mode generated C++
+./bin/aero infer benchmarks/lua/nbody.lua                # print inferred signatures
 ```
 
-Requirements for building from source: Python 3.9+, a C++17 compiler (`g++` or `zig c++`). The compiler driver is plain Python; generated executables are self-contained native binaries.
+Requirements for building from source: Python 3.9+, a C++17 compiler (`g++` or `zig c++`). The compiler driver is plain Python; generated executables are self-contained native binaries and do not need Python or a Lua installation at run time.
+
+In `standard` mode the first build compiles the bundled Lua 5.3.6 C sources into `.build_cache/lua53/<compiler-target>/`; later builds reuse that cache, so generating an executable only compiles the small wrapper program and links the cached objects.
 
 ## CLI
 
@@ -26,24 +34,40 @@ Requirements for building from source: Python 3.9+, a C++17 compiler (`g++` or `
 |---|---|
 | `aero build FILE -o OUT` | AOT compile Lua to a native executable |
 | `aero run FILE [args...]` | Compile to a temporary executable and run it |
-| `aero cpp FILE` | Print generated C++17 to stdout |
-| `aero infer FILE` | Print inferred function signatures and locals |
+| `aero cpp FILE` | Print fast-mode generated C++17 to stdout (or standard wrapper with `--mode standard`) |
+| `aero infer FILE` | Print inferred function signatures and locals (fast front end) |
 | `aero version` | Print version |
 
-Useful `build` options:
+Useful `build` / `run` options:
 
+- `--mode auto` (default) — fast AOT when the program is inside the fast subset, otherwise embedded official Lua 5.3.6.
+- `--mode standard` / `--std` — force the complete official Lua 5.3.6 engine and full standard library.
+- `--mode fast` — force native AOT; fails if the program uses unsupported features.
 - `--emit-cpp` — keep `<out>.aero.cpp` alongside the binary.
 - `--no-native` — omit `-march=native` (portable x86-64 build).
-- `--strict-fp` — disable associative floating-point reassociation and fast contraction.
+- `--strict-fp` — disable associative floating-point reassociation and fast contraction in fast mode.
 - `--O -O2` — choose optimization level (default `-O3`).
-- `--cc zig --target aarch64-linux-musl` — cross-compile with a `zig c++` driver (`--target` uses Zig's `-target` syntax). Cross builds should also pass `--no-openmp` because Zig does not ship the OpenMP runtime.
-- `--no-openmp` — disable OpenMP parallel loops, e.g. for cross builds.
+- `--cc zig --target aarch64-linux-musl` — cross-compile with a `zig c++` driver (`--target` uses Zig's `-target` syntax). Fast-mode cross builds should also pass `--no-openmp` because Zig does not ship the OpenMP runtime; standard mode never uses OpenMP.
+- `--no-openmp` — disable OpenMP parallel loops in fast mode.
+- `-v` — print which engine was selected and the commands executed.
 
 Set `AERO_CC` to choose a default C++ compiler command.
 
-## Performance
+## Complete Lua 5.3 standard mode
 
-Host: 2 logical vCPUs (AMD EPYC 9Y25 VM), GCC 11.4.0, LuaJIT 2.1 (`/tmp/LuaJIT/src/luajit`), 5 measured rounds after 1 warm-up; wall-clock process time, median. Full samples and min/stddev are in [`benchmarks/results.json`](benchmarks/results.json).
+`--mode standard` compiles the user script into a C++ wrapper that creates a Lua state, opens all official libraries (`luaL_openlibs`), sets the global `arg` table, loads the embedded source via `luaL_loadbufferx(..., "t")` and calls `lua_pcall`. The executable embeds the Lua VM and libraries, so it is standalone.
+
+- Source: official Lua 5.3.6 release tarball (`https://www.lua.org/ftp/lua-5.3.6.tar.gz`), unmodified under `vendor/lua-5.3.6/` with its MIT license.
+- Language: everything in the Lua 5.3 reference manual — integers/floats, metatables and all metamethods, closures/upvalues, varargs, tail calls, `goto`/labels, coroutines, full Lua pattern matching, `load`/`loadfile`/`dofile`, bytecode dump/load, GC, weak tables, `__gc` finalizers, full error messages and stack traces.
+- Standard library: complete `basic`, `coroutine`, `table`, `io`, `os`, `string`, `math`, `utf8`, `debug` and `package` libraries, including `require` module loading via `package.path`/`package.cpath`, `string.pack`/`unpack`/`packsize`, `table.move`, `math.random`, `io.lines`, file seeking/reading, `os.date`/`os.time`/`os.rename`/`os.remove`/`os.tmpname`, `debug.getinfo`/`getlocal`/`getupvalue`/`traceback`, etc.
+- `arg` convention for generated executables: `arg[0]` is the executable path, `arg[1..n]` are user arguments, and `arg.n = n` (same as fast mode; a standalone compiled script has no separate script path argument).
+- Cross-compilation with Zig works for `x86_64-linux-gnu`, `aarch64-linux-musl` and `x86_64-windows-gnu`.
+
+The official Lua test suite is bootstrapped by `tests` only on the official `lua` host; Aerolite's standard mode wraps the exact same unmodified sources. We ran the published Lua 5.3.4 test suite (the closest official suite for the 5.3 series) through a standard-mode executable: all 24 test files completed with `final OK !!!` (see `docs/official_suite.log`).
+
+## Fast native AOT mode and performance
+
+The fast engine is the original 0.1 AOT compiler, retained unchanged for performance workloads. Host: 2 logical vCPUs (AMD EPYC 9Y25 VM), GCC 11.4.0, LuaJIT 2.1 (`/tmp/LuaJIT/src/luajit`), 5 measured rounds after 1 warm-up; wall-clock process time, median. Full samples in [`benchmarks/results.json`](benchmarks/results.json); harness uses `--mode fast` explicitly.
 
 | Benchmark | Arg | aero median (s) | LuaJIT median (s) | Speedup (median) | Speedup (min) | Output identical |
 | fannkuchredux | 11 | 1.593630 | 3.356947 | **2.11x** | 2.08x | yes |
@@ -58,19 +82,18 @@ Host: 2 logical vCPUs (AMD EPYC 9Y25 VM), GCC 11.4.0, LuaJIT 2.1 (`/tmp/LuaJIT/s
 python3 benchmarks/bench.py --rounds 5 --warmup 1
 ```
 
-The harness builds each benchmark with `aero`, checks byte-for-byte stdout against LuaJIT, and records median/min/stddev. Absolute numbers depend on CPU, compiler version, and process-time overhead (short benchmarks such as spectralnorm have higher relative noise).
+(The standard mode is an interpreter-backed engine like reference Lua and is not expected to beat LuaJIT; the ≥2x target applies to the fast AOT path, which the harness selects.)
 
-## What makes it fast
+What makes the fast path fast:
 
-1. **Static types and table shapes.** Resolver/type inference assigns `int64_t`, `double`, `Str*`, `Table*`, and typed array/record representations (`IArr`, `DArr`, `RArr`) to locals, params, and return values. Numeric loops and record fields lower to direct C++ operations.
-2. **Whole-program AOT to C++17.** No bytecode dispatch, no interpreter loop, no JIT warm-up; all functions are static C++ and become inlinable by the host compiler.
-3. **Shape-specialized records and field caches.** Record constructors share canonical slot layouts; field reads/writes use direct slots or cached shapes. Dense numeric arrays use unboxed `int64_t`/`double` storage with bounds guards.
-4. **Bump-pointer arena allocator.** Generated programs allocate tables/strings/closures from 4 MiB zeroed blocks; there is no GC in 0.1. This removes allocation/GC overhead for short-lived benchmark workloads.
-5. **Target-aware compiler flags.** `-march=native -O3` by default, `-fassociative-math` only where safe for the program, `-ffp-contract=fast` only for programs without floating-point comparisons, and a targeted FMA peephole for the complex-multiplication pattern in mandelbrot.
-6. **Selective integer codegen.** Integer-only functions get `AERO_NO_VEC` (`optimize("no-tree-vectorize")` on GCC), which avoids a GCC vectorization regression in fannkuchredux without affecting floating-point kernels. Float reachability is computed through the static call graph.
-7. **OpenMP output-parallel loops.** Independent top-level numeric loops in `main` that pass a conservative purity/safety analysis are emitted as parallel loops with per-iteration output capture and ordered flush. Mandelbrot's outer pixel loop is the motivating case (2 vCPUs; ~1.9–2x parallel speedup).
+1. **Static types and table shapes.** Resolver/type inference assigns `int64_t`, `double`, `Str*`, `Table*`, and typed array/record representations (`IArr`, `DArr`, `RArr`) to locals, params, and return values.
+2. **Whole-program AOT to C++17.** No bytecode dispatch, no interpreter loop, no JIT warm-up; all functions are static C++ and inlinable by the host compiler.
+3. **Shape-specialized records and field caches**, with unboxed `int64_t`/`double` arrays and bounds guards.
+4. **Bump-pointer arena allocator.** No GC in fast mode, removing allocation/GC overhead for short-lived benchmark workloads (standard mode uses Lua's real GC).
+5. **Target-aware flags** (`-march=native -O3`, guarded associative FP, selective FMA peephole) and **selective integer codegen** (`AERO_NO_VEC` for integer-only functions).
+6. **OpenMP output-parallel loops** for independent top-level numeric loops in `main` (mandelbrot's outer pixel loop uses this; ~1.9–2x on 2 vCPUs).
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the pipeline and codegen details.
+See [`docs/DESIGN.md`](docs/DESIGN.md) for architecture and [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for feature boundaries and fast-mode deviations.
 
 ## Tests
 
@@ -78,20 +101,24 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the pipeline and codegen details.
 python3 tests/run_tests.py
 ```
 
-The regression suite compiles every `tests/cases/*.lua` file to a native executable and compares stdout and exit status with system Lua 5.3. Current coverage (7 files): arithmetic/bitwise/coercions, control flow and loops, functions/closures/varargs/multiple returns, tables/table library, strings/string library, `pcall`/`error`/`assert`, and metatables (`__add`, `__eq`, `__lt`, `__tostring`, `__index`).
+The regression suite (currently **20/20 passed**, log in `docs/test_run.log`) compares stdout and exit status with system Lua 5.3.6:
+
+- 7 fast-subset programs in `tests/cases/*.lua` are checked in both `--mode fast` and `--mode standard`.
+- 3 full-feature programs in `tests/cases_std/*.lua` are checked in both `auto` (fallback) and `standard`: `platform.lua` (goto, coroutines, patterns, `load`/`require`, pack/unpack, utf8, weak tables/`__gc`, full metamethods, io/os, debug), `stdlib.lua` (extended library coverage: `string.dump` bytecode, environment load, `string.pack` variants, `%q`, pattern table replacement, `math` extras, `io` read/seek/lines, `package.searchpath`, `debug.getlocal/getupvalue/traceback`, `xpcall` args, `next`, `coroutine.wrap` errors), and `auto_fallback.lua` (fast-parsable but stdlib-dependent, proving auto fallback).
 
 ## Repository layout
 
 ```
-compiler/          Python front end: lexer, parser, resolver, type inference, C++ codegen, CLI
-runtime/           Header-only C++17 runtime (values, tables, shapes, arrays, builtins, output capture)
+compiler/          Python front end + stdgen (standard-mode wrapper) + CLI
+runtime/           Header-only C++17 fast-mode runtime
+vendor/lua-5.3.6/  Unmodified official Lua 5.3.6 source (MIT), used by standard mode
 benchmarks/        Benchmark sources, bench.py harness, RESULTS.md, results.json
-tests/             Regression cases + runner
+tests/             Regression cases, standard-mode full-Lua cases, runner
 examples/          Small example programs
 bin/aero           Launcher script for the Python CLI
-dist/bin/          Prebuilt multi-architecture executables (see below)
+dist/bin/          Prebuilt multi-architecture executables (fast + standard)
 dist/*.7z          Release archive
-docs/              Design, compatibility, benchmark methodology, screenshots
+docs/              Design, compatibility, official suite log, screenshots
 ```
 
 ## Screenshots
@@ -102,34 +129,25 @@ docs/              Design, compatibility, benchmark methodology, screenshots
 
 ![Multi-architecture binaries](docs/screenshots/multiarch.png)
 
+![Official Lua test suite in standard mode](docs/screenshots/official_suite.png)
+
 ## Prebuilt binaries
 
-`dist/bin/` ships the five benchmarks plus `hello` for three targets:
+`dist/bin/` ships, for three targets, the five benchmarks plus `hello` built with the fast AOT engine, and `hello_std` built with the complete standard Lua 5.3.6 engine:
 
 - `dist/bin/linux-x86_64/` — ELF x86-64
 - `dist/bin/linux-aarch64/` — statically linked ELF aarch64 (musl)
 - `dist/bin/windows-x86_64/` — PE32+ x86-64 `.exe`
 
-The Windows and aarch64 binaries were produced with `zig c++` 0.17.1 via `aero build --cc zig --target ... --no-openmp`; the Linux x86-64 binaries in `dist/bin` are cross-built portable executables, while benchmark numbers in this README were measured with native `g++ -march=native` builds. The same sources can be rebuilt natively:
+Cross builds use `zig c++` 0.17.1 via `aero build --cc zig --target ... --no-openmp` (fast) or `--mode standard` (no OpenMP needed); benchmark numbers above were measured with native `g++ -march=native` builds. Rebuild natively:
 
 ```bash
 for b in fannkuchredux spectralnorm nbody binarytrees mandelbrot; do
-  ./bin/aero build benchmarks/lua/$b.lua -o /tmp/$b
+  ./bin/aero build benchmarks/lua/$b.lua -o /tmp/$b --mode fast
 done
+./bin/aero build examples/hello.lua -o /tmp/hello_std --std
 ```
-
-Executables are named per benchmark and take the benchmark argument on the command line (e.g. `./dist/bin/linux-x86_64/nbody 1000000`). `mandelbrot` writes binary PBM output; use `sha256sum` to compare.
-
-## Compatibility and limitations (0.1)
-
-- Implements a substantial Lua 5.3 core subset: lexical scoping, closures/upvalues, tables (arrays, string-keyed records/objects, hash keys), numeric/generic loops, multiple returns, varargs, `pcall`/`error`/`assert`, basic metatables (`__add` and other arithmetic/comparison metamethods, `__index`, `__tostring`), and common `string`/`table`/`math`/`io`/`os` functions.
-- Not implemented: coroutines, `goto`/labels, full Lua pattern matching for `string.find`/`gsub` (plain substring matching is implemented), weak tables, `debug`, `load`/`loadstring`/`dofile`, `require` modules, userdata, `__gc`, hexadecimal float literals, and full standard-library parity.
-- Memory is managed by an immortal arena (no collection/reclamation). Long-running programs that allocate unboundedly will grow memory.
-- Associative floating-point reassociation is enabled by default for performance; use `--strict-fp` for strict association and contraction-off semantics. The FMA peephole is still tied to the numeric codegen path.
-- Runtime error messages from `pcall` currently contain the message but do not prepend `file:line:`.
-- `array index out of bounds` raises a Lua error rather than returning `nil` on hot typed-array paths.
-- `AERO_NO_VEC` uses a GCC-specific `optimize` attribute; on Clang/Zig it is a no-op (correctness unaffected).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Aerolite is MIT-licensed (see `LICENSE`). It bundles unmodified Lua 5.3.6 sources copyright Lua.org, PUC-Rio under the MIT license; the full Lua license text is in `vendor/lua-5.3.6/doc/readme.html` and `THIRD_PARTY.md`.

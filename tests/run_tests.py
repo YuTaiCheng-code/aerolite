@@ -1,37 +1,54 @@
 #!/usr/bin/env python3
-"""Aerolite regression suite: compiles every tests/cases/*.lua, runs it, and
-compares stdout byte-for-byte with the system Lua 5.3 reference interpreter."""
+"""Aerolite regression suite.
+
+- tests/cases/*.lua       -> compiled with `--mode fast` (native AOT path)
+- tests/cases_std/*.lua   -> compiled with default `--mode auto` (should route
+                             to the embedded official Lua 5.3.6 engine for full
+                             language/stdlib features)
+Both are compared byte-for-byte against system Lua 5.3.
+"""
 import glob, os, shutil, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF = shutil.which("lua5.3") or shutil.which("lua")
 
-def main():
-    cases = sorted(glob.glob(os.path.join(ROOT, "tests", "cases", "*.lua")))
+def run_group(cases, mode, tmp):
     failed = 0
-    tmp = tempfile.mkdtemp(prefix="aero_tests_")
     for case in cases:
-        name = os.path.basename(case)
-        exe = os.path.join(tmp, name[:-4])
-        cp = subprocess.run([sys.executable, "-m", "compiler.cli", "build", case, "-o", exe],
+        name = os.path.relpath(case, ROOT)
+        exe = os.path.join(tmp, mode + "_" + os.path.basename(case)[:-4])
+        cp = subprocess.run([sys.executable, "-m", "compiler.cli", "build", case, "-o", exe, "--mode", mode],
                             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if cp.returncode != 0:
-            print(f"FAIL {name}: compile error\n{cp.stderr[-800:]}")
+            print(f"FAIL [{mode}] {name}: compile error\n{cp.stderr[-800:]}")
             failed += 1; continue
-        run = subprocess.run([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        run = subprocess.run([exe], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         if REF:
-            ref = subprocess.run([REF, case], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            ref = subprocess.run([REF, case], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
             ok = run.returncode == ref.returncode and run.stdout == ref.stdout
         else:
             ok = run.returncode == 0
         if ok:
-            print(f"PASS {name}")
+            print(f"PASS [{mode}] {name}")
         else:
             failed += 1
-            print(f"FAIL {name}: rc={run.returncode} stderr={run.stderr[-300:]!r}")
+            print(f"FAIL [{mode}] {name}: rc={run.returncode} stderr={run.stderr[-300:]!r}")
             print("  aero:", repr(run.stdout))
             if REF: print("  ref :", repr(ref.stdout))
+    return failed
+
+def main():
+    fast_cases = sorted(glob.glob(os.path.join(ROOT, "tests", "cases", "*.lua")))
+    std_cases = sorted(glob.glob(os.path.join(ROOT, "tests", "cases_std", "*.lua")))
+    tmp = tempfile.mkdtemp(prefix="aero_tests_")
+    failed = run_group(fast_cases, "fast", tmp)
+    # Fast-subset programs must also behave identically on the standard engine.
+    failed += run_group(fast_cases, "standard", tmp)
+    failed += run_group(std_cases, "auto", tmp)
+    # Explicit standard mode must also run the full suite correctly.
+    failed += run_group(std_cases, "standard", tmp)
     shutil.rmtree(tmp, ignore_errors=True)
-    print(f"\n{len(cases)-failed}/{len(cases)} passed")
+    total = 2 * len(fast_cases) + 2 * len(std_cases)
+    print(f"\n{total - failed}/{total} passed")
     return 1 if failed else 0
 
 if __name__ == "__main__":

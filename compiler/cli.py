@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Aerolite Python driver: compile a Lua source file to C++ and build it."""
+"""Aerolite driver: fast AOT native mode + complete standard Lua 5.3 mode."""
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -11,9 +12,12 @@ from .parser import parse
 from .resolver import resolve
 from .typesys import infer_types
 from .codegen import generate_cpp
+from .stdgen import generate_std_cpp, fast_mode_compatible, LUA_SOURCES
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME_DIR = os.path.join(ROOT, "runtime")
+LUA_DIR = os.path.join(ROOT, "vendor", "lua-5.3.6")
+LUA_SRC = os.path.join(LUA_DIR, "src")
 
 
 def compile_source(src: str, filename: str = "<chunk>"):
@@ -24,16 +28,110 @@ def compile_source(src: str, filename: str = "<chunk>"):
     return cpp, res, ts
 
 
+def _cache_root() -> str:
+    preferred = os.path.join(ROOT, ".build_cache")
+    try:
+        os.makedirs(preferred, exist_ok=True)
+        return preferred
+    except OSError:
+        fallback = os.path.join(tempfile.gettempdir(), "aero_build_cache")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
+def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False):
+    """Compile (once per target) the vendored official Lua 5.3.6 C sources.
+    Returns the list of object files to link into a standard-mode binary."""
+    parts = shlex.split(cc or os.environ.get("AERO_CC") or "g++")
+    exe = os.path.basename(parts[0])
+    is_zig = exe == "zig"
+    if is_zig:
+        cbase = parts + ["cc"]
+        if target:
+            cbase += ["-target", target]
+        tag = "zig-" + (target or "native")
+    else:
+        if "++" in exe:
+            cexe = exe.replace("++", "")
+            if exe.startswith("clang++"):
+                cexe = "clang"
+            elif exe.startswith("g++"):
+                cexe = "gcc"
+            elif exe.startswith("x86_64-w64-mingw32-g++"):
+                cexe = exe.replace("g++", "gcc")
+            cpath = os.path.join(os.path.dirname(parts[0]), cexe) if os.path.dirname(parts[0]) else cexe
+        else:
+            cpath = parts[0]
+        cbase = [cpath] + parts[1:]
+        tag = "native-" + os.path.basename(parts[0])
+    if target is None:
+        is_linux = sys.platform.startswith("linux")
+        is_macos = sys.platform == "darwin"
+        is_windows = sys.platform.startswith("win")
+    else:
+        is_linux = "linux" in target
+        is_macos = ("macos" in target) or ("darwin" in target)
+        is_windows = "windows" in target or "mingw" in target
+    defines = ["-O2"]
+    if is_linux:
+        defines.append("-DLUA_USE_LINUX")
+    elif is_macos:
+        defines.append("-DLUA_USE_MACOSX")
+    cache = os.path.join(_cache_root(), "lua53", tag)
+    os.makedirs(cache, exist_ok=True)
+    objs = []
+    for name in LUA_SOURCES:
+        src = os.path.join(LUA_SRC, name + ".c")
+        obj = os.path.join(cache, name + ".o")
+        if (not os.path.exists(obj)) or os.path.getmtime(obj) < os.path.getmtime(src):
+            cmd = cbase + defines + ["-I", LUA_SRC, "-c", src, "-o", obj]
+            if verbose:
+                sys.stderr.write(" ".join(cmd) + "\n")
+            proc = subprocess.run(cmd)
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed to compile vendored Lua source {name}.c")
+        objs.append(obj)
+    return objs, is_linux, is_macos, is_windows
+
+
+def _build_standard(src_path, src, cpp_path, exe_path, opt, verbose, cc, target, march, openmp):
+    cpp = generate_std_cpp(src, src_path)
+    with open(cpp_path, "w", encoding="utf-8") as f:
+        f.write(cpp)
+    cc = cc or os.environ.get("AERO_CC") or "g++"
+    parts = shlex.split(cc)
+    if os.path.basename(parts[0]) == "zig" or parts[0].endswith("/zig"):
+        parts.append("c++")
+    if target:
+        parts.extend(["-target", target])
+        march = False
+    try:
+        objs, is_linux, _, _ = ensure_lua_objects(cc, target, verbose)
+    except Exception as e:
+        sys.stderr.write(f"aero: {e}\n")
+        return 1
+    cmd = parts + ["-std=c++17", opt, "-I", LUA_SRC, "-o", exe_path, cpp_path]
+    if march:
+        cmd.insert(len(parts) + 2, "-march=native")
+    cmd.extend(objs)
+    if is_linux:
+        cmd.extend(["-ldl", "-lm"])
+    if verbose:
+        sys.stderr.write(" ".join(cmd) + "\n")
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        sys.stderr.write("aero: C++ compilation failed (standard mode)\n")
+        return proc.returncode
+    if verbose:
+        sys.stderr.write(f"aero: built {exe_path} (standard Lua 5.3.6 mode)\n")
+    return 0
+
+
 def build(src_path: str, out_path: str, emit_cpp: bool = False, verbose: bool = False,
           opt: str = "-O3", march: bool = True, extra_flags=None, associative: bool = True,
-          cc: str = None, target: str = None, openmp: bool = True):
+          cc: str = None, target: str = None, openmp: bool = True, mode: str = "auto"):
     with open(src_path, "r", encoding="utf-8") as f:
         src = f.read()
-    try:
-        cpp, res, ts = compile_source(src, src_path)
-    except Exception as e:
-        sys.stderr.write(f"aero: compile error: {e}\n")
-        return 1
     base = os.path.abspath(out_path)
     keep_cpp = emit_cpp or base.endswith(".cpp")
     if base.endswith(".cpp"):
@@ -46,12 +144,37 @@ def build(src_path: str, out_path: str, emit_cpp: bool = False, verbose: bool = 
     if not keep_cpp:
         workdir = tempfile.mkdtemp(prefix="aero_")
         cpp_path = os.path.join(workdir, "program.cpp")
+
+    use_std = mode == "standard"
+    cpp = None
+    res = ts = None
+    if not use_std:
+        try:
+            cpp, res, ts = compile_source(src, src_path)
+        except Exception as e:
+            if mode == "fast":
+                sys.stderr.write(f"aero: compile error: {e}\n")
+                return 1
+            if verbose:
+                sys.stderr.write(f"aero: fast front end rejected program ({e}); using standard Lua mode\n")
+            use_std = True
+        if (not use_std) and mode == "auto":
+            ok, reason = fast_mode_compatible(res, ts)
+            if not ok:
+                if verbose:
+                    sys.stderr.write(f"aero: `{reason}` requires standard mode; embedding official Lua 5.3.6\n")
+                use_std = True
+    if use_std:
+        return _build_standard(src_path, src, cpp_path, exe_path, opt, verbose, cc, target,
+                               march and not target, openmp)
+    if base.endswith(".cpp"):
+        with open(cpp_path, "w", encoding="utf-8") as f:
+            f.write(cpp)
+        return 0
     with open(cpp_path, "w", encoding="utf-8") as f:
         f.write(cpp)
-    if base.endswith(".cpp"):
-        return 0
     cc = cc or os.environ.get("AERO_CC") or "g++"
-    cc_parts = cc.split()
+    cc_parts = shlex.split(cc)
     if os.path.basename(cc_parts[0]) == "zig" or cc_parts[0].endswith("/zig"):
         cc_parts.append("c++")
     if target:
@@ -85,11 +208,14 @@ def build(src_path: str, out_path: str, emit_cpp: bool = False, verbose: bool = 
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="aero", description="Aerolite: ahead-of-time Lua compiler")
+    ap = argparse.ArgumentParser(prog="aero", description="Aerolite: AOT Lua compiler with full Lua 5.3 standard mode")
     sub = ap.add_subparsers(dest="cmd")
     b = sub.add_parser("build", help="compile a Lua file to a native executable")
     b.add_argument("file")
     b.add_argument("-o", "--output", default="a.out")
+    b.add_argument("--mode", choices=["auto", "fast", "standard"], default="auto",
+                   help="auto: fast native path when safe, else full Lua 5.3.6 mode; fast: force native; standard: force complete Lua 5.3.6")
+    b.add_argument("--std", action="store_true", help="alias for --mode standard")
     b.add_argument("--emit-cpp", action="store_true", help="keep generated C++ next to the binary")
     b.add_argument("--no-native", action="store_true", help="do not pass -march=native")
     b.add_argument("--strict-fp", action="store_true", help="keep strict floating-point association")
@@ -101,21 +227,26 @@ def main(argv=None):
     r = sub.add_parser("run", help="compile and run")
     r.add_argument("file")
     r.add_argument("args", nargs=argparse.REMAINDER)
+    r.add_argument("--mode", choices=["auto", "fast", "standard"], default="auto")
+    r.add_argument("--std", action="store_true")
     r.add_argument("--emit-cpp", action="store_true")
     r.add_argument("--keep", action="store_true")
     p = sub.add_parser("cpp", help="emit generated C++ to stdout")
     p.add_argument("file")
+    p.add_argument("--mode", choices=["auto", "fast", "standard"], default="fast")
     q = sub.add_parser("infer", help="print inferred function signatures")
     q.add_argument("file")
     sub.add_parser("version")
 
     ns = ap.parse_args(argv)
     if ns.cmd == "version":
-        print("Aerolite 0.1 (aero)")
+        print("Aerolite 0.2.0 (aero) — fast AOT + official Lua 5.3.6 standard mode")
         return 0
     if ns.cmd in ("cpp", "infer"):
         with open(ns.file, "r", encoding="utf-8") as f:
             src = f.read()
+        if ns.cmd == "cpp" and getattr(ns, "mode", "fast") == "standard":
+            sys.stdout.write(generate_std_cpp(src, ns.file)); return 0
         try:
             cpp, res, ts = compile_source(src, ns.file)
         except Exception as e:
@@ -133,9 +264,10 @@ def main(argv=None):
                         print(f"    {s.name}:{s.ty} captured={s.captured}")
         return 0
     if ns.cmd == "build":
+        mode = "standard" if ns.std else ns.mode
         return build(ns.file, ns.output, emit_cpp=ns.emit_cpp, verbose=ns.verbose,
                      opt=ns.O, march=not ns.no_native and not ns.target, associative=not ns.strict_fp,
-                     cc=ns.cc, target=ns.target, openmp=not ns.no_openmp)
+                     cc=ns.cc, target=ns.target, openmp=not ns.no_openmp, mode=mode)
     if ns.cmd == "run":
         args = list(ns.args)
         if args and args[0] == "--":
@@ -143,7 +275,8 @@ def main(argv=None):
         exe = os.path.abspath(ns.file) + ".aero.bin"
         if not ns.keep:
             exe = tempfile.mktemp(prefix="aero_bin_")
-        rc = build(ns.file, exe, emit_cpp=ns.emit_cpp, verbose=False, march=True)
+        mode = "standard" if ns.std else ns.mode
+        rc = build(ns.file, exe, emit_cpp=ns.emit_cpp, verbose=False, march=True, mode=mode)
         if rc != 0:
             return rc
         try:

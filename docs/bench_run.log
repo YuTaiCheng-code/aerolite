@@ -1,0 +1,5 @@
+fannkuchredux   aero=1.593630s luajit=3.356947s speedup=2.11x identical=True
+spectralnorm    aero=0.007917s luajit=0.045342s speedup=5.73x identical=True
+nbody           aero=0.047981s luajit=0.103118s speedup=2.15x identical=True
+binarytrees     aero=0.056024s luajit=0.552821s speedup=9.87x identical=True
+mandelbrot      aero=0.068051s luajit=0.148643s speedup=2.18x identical=True

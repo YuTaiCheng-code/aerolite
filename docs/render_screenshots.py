@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Render captured terminal transcripts as PNG screenshots for the README."""
+from PIL import Image, ImageDraw, ImageFont
+import os, re
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "docs", "screenshots")
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+BG = (13, 17, 23); BAR = (32, 36, 44); FG = (226, 232, 240); DIM = (125, 133, 144)
+GREEN = (74, 222, 128); CYAN = (34, 211, 238); YELLOW = (250, 204, 21); RED = (248, 113, 113)
+
+def render(name, title, lines, width=1480, font_size=25):
+    f = ImageFont.truetype(FONT, font_size); fb = ImageFont.truetype(BOLD, font_size)
+    lh = font_size + 13; pad = 34; top = 58; bottom = 48
+    height = top + pad + lh * len(lines) + bottom
+    img = Image.new("RGB", (width, height), BG); d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, width, 46], fill=BAR)
+    for i, c in enumerate([(255, 95, 86), (255, 189, 46), (39, 201, 63)]):
+        d.ellipse([22 + i * 30, 15, 40 + i * 30, 33], fill=c)
+    d.text((width // 2, 23), title, font=ImageFont.truetype(FONT, 20), fill=DIM, anchor="mm")
+    y = top + pad
+    for ln in lines:
+        if ln.startswith("$ "):
+            d.text((pad, y), "$", font=fb, fill=GREEN)
+            d.text((pad + 26, y), ln[2:], font=f, fill=CYAN)
+        elif "PASS" in ln:
+            d.text((pad, y), ln, font=f, fill=(200, 240, 210))
+        elif "passed" in ln:
+            d.text((pad, y), ln, font=fb, fill=GREEN)
+        elif "speedup=" in ln:
+            m = re.match(r"(\S+)\s+(.*?)speedup=([0-9.]+x)\s+identical=(\w+)", ln)
+            if m:
+                d.text((pad, y), m.group(1).ljust(16), font=fb, fill=YELLOW)
+                d.text((pad + int(width * 0.25), y), m.group(2), font=f, fill=FG)
+                d.text((pad + int(width * 0.72), y), m.group(3), font=fb, fill=GREEN)
+                d.text((pad + int(width * 0.82), y), "identical=" + m.group(4), font=f, fill=(160, 230, 190))
+            else: d.text((pad, y), ln, font=f, fill=FG)
+        elif "Geometric-mean" in ln or "ELF" in ln or "PE32" in ln:
+            d.text((pad, y), ln, font=f, fill=(180, 230, 255))
+        else:
+            d.text((pad, y), ln, font=f, fill=FG)
+        y += lh
+    d.text((pad, height - 26), "aerolite 0.1.0  ·  captured on this host", font=ImageFont.truetype(FONT, 16), fill=DIM)
+    path = os.path.join(OUT, name); img.save(path); print(path)
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    tests = open(os.path.join(ROOT, "docs", "test_run.log")).read().strip().splitlines()
+    bench = open(os.path.join(ROOT, "docs", "bench_run.log")).read().strip().splitlines()
+    render("tests.png", "aerolite — regression tests vs Lua 5.3", ["$ python3 tests/run_tests.py"] + tests, width=1500)
+    render("benchmarks.png", "aerolite — benchmarks vs LuaJIT 2.1 (5 rounds, median)", ["$ python3 benchmarks/bench.py --rounds 5 --warmup 1"] + bench + ["", "Geometric-mean speedup: 3.54x  ·  all stdout byte-identical to LuaJIT"], width=1700)
+    files = ["dist/bin/linux-x86_64/nbody", "dist/bin/linux-aarch64/nbody", "dist/bin/windows-x86_64/nbody.exe"]
+    import subprocess
+    fl = subprocess.run(["file"] + files, capture_output=True, text=True).stdout.strip().splitlines()
+    fl = [x.replace("dist/bin/", "dist/bin/") for x in fl]
+    render("multiarch.png", "aerolite — prebuilt multi-architecture binaries", ["$ ./bin/aero version", "Aerolite 0.1 (aero)", "$ file dist/bin/*/nbody*"] + fl, width=2450, font_size=20)
+
+if __name__ == "__main__":
+    main()

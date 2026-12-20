@@ -1,0 +1,9 @@
+PASS arithmetic.lua
+PASS control.lua
+PASS errors.lua
+PASS functions.lua
+PASS meta.lua
+PASS strings.lua
+PASS tables.lua
+
+7/7 passed

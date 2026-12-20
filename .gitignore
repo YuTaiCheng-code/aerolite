@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.o
+*.pdb
+a.out
+*.aero.cpp
+*.aero.bin
+dist/aerolite-*/

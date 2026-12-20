@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Aerolite CLI launcher.
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m compiler.cli "$@"

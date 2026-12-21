@@ -1,0 +1,11 @@
+loadlib	function	nil
+direct	5.5
+require	table	42.0	hello, aero
+int	9007199254740993
+varargs	3	6.5
+cb	42.0
+point	userdata	25.0
+gc	1
+err	false	true
+tbl	41
+ver	Lua 5.3

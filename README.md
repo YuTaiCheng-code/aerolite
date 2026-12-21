@@ -7,7 +7,7 @@ Aerolite is a Lua 5.3 implementation with two execution engines behind one CLI:
 
 `auto` (default) tries the fast AOT path first and automatically switches to the embedded official Lua 5.3.6 engine when the source fails fast parsing or uses features outside the fast subset. Use `--mode standard` when strict Lua 5.3 semantics are required in every case (the fast path intentionally makes documented trade-offs such as arena allocation without GC and relaxed floating-point association).
 
-> Status: **0.2.0** — complete Lua 5.3.6 standard mode + full standard library, auto fallback, and the 0.1 native fast path retained. See [Compatibility](docs/COMPATIBILITY.md) for the exact boundaries of each mode.
+> Status: **0.3.0** — complete Lua 5.3.6 standard mode + full standard library, auto fallback, native C extension modules (Lua 5.3 ABI) in standard mode, and the 0.1 native fast path retained. See [Compatibility](docs/COMPATIBILITY.md) and [C extension modules](docs/C_MODULES.md).
 
 ## Quick start
 
@@ -26,7 +26,7 @@ cd aerolite
 
 Requirements for building from source: Python 3.9+, a C++17 compiler (`g++` or `zig c++`). The compiler driver is plain Python; generated executables are self-contained native binaries and do not need Python or a Lua installation at run time.
 
-In `standard` mode the first build compiles the bundled Lua 5.3.6 C sources into `.build_cache/lua53/<compiler-target>/`; later builds reuse that cache, so generating an executable only compiles the small wrapper program and links the cached objects.
+In `standard` mode the first build compiles the bundled Lua 5.3.6 C sources into `.build_cache/lua53/<compiler-target>/`; later builds reuse that cache, so generating an executable only compiles the small wrapper program and links the cached objects. Dynamically linked Linux/macOS standard-mode executables export the Lua C API so native Lua 5.3 C extension modules load through `require`/`package.loadlib`; on Windows, standard mode emits `lua53.dll` + `lua53.lib` next to the executable (see [C extension modules](docs/C_MODULES.md)).
 
 ## CLI
 
@@ -58,6 +58,7 @@ Set `AERO_CC` to choose a default C++ compiler command.
 `--mode standard` compiles the user script into a C++ wrapper that creates a Lua state, opens all official libraries (`luaL_openlibs`), sets the global `arg` table, loads the embedded source via `luaL_loadbufferx(..., "t")` and calls `lua_pcall`. The executable embeds the Lua VM and libraries, so it is standalone.
 
 - Source: official Lua 5.3.6 release tarball (`https://www.lua.org/ftp/lua-5.3.6.tar.gz`), unmodified under `vendor/lua-5.3.6/` with its MIT license.
+- C extension modules: `require`, `package.loadlib`, `package.cpath` and `package.searchers` work with standard Lua 5.3 ABI modules. Dynamic Linux/macOS executables export the full embedded Lua C API (`-Wl,-E` / `-Wl,-export_dynamic`). Windows standard executables link against a generated `lua53.dll` (copied next to the `.exe`, together with `lua53.lib` for building modules) and expose the standard `lua53.dll` module ABI. Static musl aarch64 binaries cannot `dlopen`. Fast mode has no Lua C API; `auto` routes `require`/`package` programs to standard mode. See [docs/C_MODULES.md](docs/C_MODULES.md).
 - Language: everything in the Lua 5.3 reference manual — integers/floats, metatables and all metamethods, closures/upvalues, varargs, tail calls, `goto`/labels, coroutines, full Lua pattern matching, `load`/`loadfile`/`dofile`, bytecode dump/load, GC, weak tables, `__gc` finalizers, full error messages and stack traces.
 - Standard library: complete `basic`, `coroutine`, `table`, `io`, `os`, `string`, `math`, `utf8`, `debug` and `package` libraries, including `require` module loading via `package.path`/`package.cpath`, `string.pack`/`unpack`/`packsize`, `table.move`, `math.random`, `io.lines`, file seeking/reading, `os.date`/`os.time`/`os.rename`/`os.remove`/`os.tmpname`, `debug.getinfo`/`getlocal`/`getupvalue`/`traceback`, etc.
 - `arg` convention for generated executables: `arg[0]` is the executable path, `arg[1..n]` are user arguments, and `arg.n = n` (same as fast mode; a standalone compiled script has no separate script path argument).
@@ -101,10 +102,11 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for architecture and [`docs/COMPATIBILITY
 python3 tests/run_tests.py
 ```
 
-The regression suite (currently **20/20 passed**, log in `docs/test_run.log`) compares stdout and exit status with system Lua 5.3.6:
+The regression suite (currently **22/22 passed**, log in `docs/test_run.log`) compares stdout and exit status with system Lua 5.3.6:
 
 - 7 fast-subset programs in `tests/cases/*.lua` are checked in both `--mode fast` and `--mode standard`.
 - 3 full-feature programs in `tests/cases_std/*.lua` are checked in both `auto` (fallback) and `standard`: `platform.lua` (goto, coroutines, patterns, `load`/`require`, pack/unpack, utf8, weak tables/`__gc`, full metamethods, io/os, debug), `stdlib.lua` (extended library coverage: `string.dump` bytecode, environment load, `string.pack` variants, `%q`, pattern table replacement, `math` extras, `io` read/seek/lines, `package.searchpath`, `debug.getlocal/getupvalue/traceback`, `xpcall` args, `next`, `coroutine.wrap` errors), and `auto_fallback.lua` (fast-parsable but stdlib-dependent, proving auto fallback).
+- 1 native C module program (`tests/cases_cmodule/cmodule.lua`, built from `tests/cmodules/aero_testmod.c`) is checked in both `auto` and `standard` modes against system `lua5.3`, covering `require`, `package.loadlib`, C callbacks, userdata/metatables, `__gc`, errors and 64-bit integers.
 
 ## Repository layout
 
@@ -116,9 +118,9 @@ benchmarks/        Benchmark sources, bench.py harness, RESULTS.md, results.json
 tests/             Regression cases, standard-mode full-Lua cases, runner
 examples/          Small example programs
 bin/aero           Launcher script for the Python CLI
-dist/bin/          Prebuilt multi-architecture executables (fast + standard)
+dist/bin/          Prebuilt multi-architecture executables (fast + standard + C module demos)
 dist/*.7z          Release archive
-docs/              Design, compatibility, official suite log, screenshots
+docs/              Design, compatibility, C module guide, official suite log, screenshots
 ```
 
 ## Screenshots
@@ -131,13 +133,15 @@ docs/              Design, compatibility, official suite log, screenshots
 
 ![Official Lua test suite in standard mode](docs/screenshots/official_suite.png)
 
+![Native C extension module demo](docs/screenshots/cmodule.png)
+
 ## Prebuilt binaries
 
-`dist/bin/` ships, for three targets, the five benchmarks plus `hello` built with the fast AOT engine, and `hello_std` built with the complete standard Lua 5.3.6 engine:
+`dist/bin/` ships, for three targets, the five benchmarks plus `hello` built with the fast AOT engine, and `standard_demo` built with the complete standard Lua 5.3.6 engine:
 
-- `dist/bin/linux-x86_64/` — ELF x86-64
-- `dist/bin/linux-aarch64/` — statically linked ELF aarch64 (musl)
-- `dist/bin/windows-x86_64/` — PE32+ x86-64 `.exe`
+- `dist/bin/linux-x86_64/` — dynamically linked ELF x86-64; `standard_demo` exports the Lua 5.3 C API and `aero_testmod.so` is a ready-to-`require` demo module
+- `dist/bin/linux-aarch64/` — statically linked ELF aarch64 (musl); standalone binaries, no `dlopen`
+- `dist/bin/windows-x86_64/` — PE32+ x86-64 `.exe`; `standard_demo.exe` requires the companion `lua53.dll` (shipped) and `lua53.lib` enables building modules; `aero_testmod.dll` is a demo module
 
 Cross builds use `zig c++` 0.17.1 via `aero build --cc zig --target ... --no-openmp` (fast) or `--mode standard` (no OpenMP needed); benchmark numbers above were measured with native `g++ -march=native` builds. Rebuild natively:
 
@@ -145,7 +149,7 @@ Cross builds use `zig c++` 0.17.1 via `aero build --cc zig --target ... --no-ope
 for b in fannkuchredux spectralnorm nbody binarytrees mandelbrot; do
   ./bin/aero build benchmarks/lua/$b.lua -o /tmp/$b --mode fast
 done
-./bin/aero build examples/hello.lua -o /tmp/hello_std --std
+./bin/aero build examples/standard_demo.lua -o /tmp/standard_demo --std
 ```
 
 ## License

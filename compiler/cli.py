@@ -3,6 +3,7 @@
 import argparse
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,12 +40,11 @@ def _cache_root() -> str:
         return fallback
 
 
-def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False):
-    """Compile (once per target) the vendored official Lua 5.3.6 C sources.
-    Returns the list of object files to link into a standard-mode binary."""
+def _toolchain(cc, target):
+    """Normalize compiler command, C compiler command, cache tag and platform."""
     parts = shlex.split(cc or os.environ.get("AERO_CC") or "g++")
     exe = os.path.basename(parts[0])
-    is_zig = exe == "zig"
+    is_zig = exe == "zig" or parts[0].endswith("/zig")
     if is_zig:
         cbase = parts + ["cc"]
         if target:
@@ -72,11 +72,25 @@ def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False):
         is_linux = "linux" in target
         is_macos = ("macos" in target) or ("darwin" in target)
         is_windows = "windows" in target or "mingw" in target
+    return parts, cbase, tag, is_linux, is_macos, is_windows
+
+
+def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False, export_dll: bool = False):
+    """Compile (once per target) the vendored official Lua 5.3.6 C sources.
+    Returns (object files, is_linux, is_macos, is_windows, cache_dir).
+    With export_dll=True objects are compiled with LUA_BUILD_AS_DLL so they
+    can be linked into a shared lua53.dll on Windows."""
+    parts, cbase, tag, is_linux, is_macos, is_windows = _toolchain(cc, target)
+    if export_dll:
+        tag += "-dll"
     defines = ["-O2"]
-    if is_linux:
-        defines.append("-DLUA_USE_LINUX")
-    elif is_macos:
-        defines.append("-DLUA_USE_MACOSX")
+    if export_dll:
+        defines.append("-DLUA_BUILD_AS_DLL")
+    else:
+        if is_linux:
+            defines.append("-DLUA_USE_LINUX")
+        elif is_macos:
+            defines.append("-DLUA_USE_MACOSX")
     cache = os.path.join(_cache_root(), "lua53", tag)
     os.makedirs(cache, exist_ok=True)
     objs = []
@@ -91,7 +105,26 @@ def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False):
             if proc.returncode != 0:
                 raise RuntimeError(f"failed to compile vendored Lua source {name}.c")
         objs.append(obj)
-    return objs, is_linux, is_macos, is_windows
+    return objs, is_linux, is_macos, is_windows, cache
+
+
+def ensure_windows_lua_dll(cc: str, target: str = None, verbose: bool = False):
+    """Build (once per target) lua53.dll and its import library from the
+    vendored Lua C sources. Windows C extension modules link against the
+    standard lua53.dll ABI, exactly like official Lua for Windows builds."""
+    objs, _, _, _, cache = ensure_lua_objects(cc, target, verbose, export_dll=True)
+    _, cbase, _, _, _, _ = _toolchain(cc, target)
+    dll = os.path.join(cache, "lua53.dll")
+    implib = os.path.join(cache, "lua53.lib")
+    newest_obj = max((os.path.getmtime(o) for o in objs), default=0)
+    if (not os.path.exists(dll)) or (not os.path.exists(implib)) or min(os.path.getmtime(dll), os.path.getmtime(implib)) < newest_obj:
+        cmd = cbase + ["-shared", "-o", dll] + objs + ["-Wl,--out-implib," + implib]
+        if verbose:
+            sys.stderr.write(" ".join(cmd) + "\n")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError("failed to build lua53.dll")
+    return dll, implib
 
 
 def _build_standard(src_path, src, cpp_path, exe_path, opt, verbose, cc, target, march, openmp):
@@ -105,8 +138,30 @@ def _build_standard(src_path, src, cpp_path, exe_path, opt, verbose, cc, target,
     if target:
         parts.extend(["-target", target])
         march = False
+    _, _, _, is_linux, is_macos, is_windows = _toolchain(cc, target)
     try:
-        objs, is_linux, _, _ = ensure_lua_objects(cc, target, verbose)
+        if is_windows:
+            # Windows uses the standard lua53.dll ABI so C extension modules
+            # compiled against Lua 5.3 for Windows load against the same DLL
+            # as the generated host executable. Copy the DLL (and import
+            # library for module builds) next to the output executable.
+            dll, implib = ensure_windows_lua_dll(cc, target, verbose)
+            cmd = parts + ["-std=c++17", opt, "-I", LUA_SRC, "-DLUA_BUILD_AS_DLL", "-o", exe_path, cpp_path, implib]
+            if march:
+                cmd.insert(len(parts) + 2, "-march=native")
+            if verbose:
+                sys.stderr.write(" ".join(cmd) + "\n")
+            proc = subprocess.run(cmd)
+            if proc.returncode != 0:
+                sys.stderr.write("aero: C++ compilation failed (standard mode)\n")
+                return proc.returncode
+            outdir = os.path.dirname(os.path.abspath(exe_path))
+            shutil.copy2(dll, os.path.join(outdir, "lua53.dll"))
+            shutil.copy2(implib, os.path.join(outdir, "lua53.lib"))
+            if verbose:
+                sys.stderr.write(f"aero: built {exe_path} (standard Lua 5.3.6 mode, lua53.dll) \n")
+            return 0
+        objs, is_linux, is_macos, is_windows, _ = ensure_lua_objects(cc, target, verbose)
     except Exception as e:
         sys.stderr.write(f"aero: {e}\n")
         return 1
@@ -114,8 +169,17 @@ def _build_standard(src_path, src, cpp_path, exe_path, opt, verbose, cc, target,
     if march:
         cmd.insert(len(parts) + 2, "-march=native")
     cmd.extend(objs)
+    # Export the embedded Lua 5.3 C API so dynamically loaded C extension
+    # modules (`require` of a .so/.dylib/.dll) can resolve lua_* symbols
+    # against the host executable. Static musl builds cannot dlopen at all,
+    # so skip the flag there.
+    static_elf = bool(target and "musl" in target)
     if is_linux:
         cmd.extend(["-ldl", "-lm"])
+        if not static_elf:
+            cmd.append("-Wl,-E")
+    elif is_macos:
+        cmd.append("-Wl,-export_dynamic")
     if verbose:
         sys.stderr.write(" ".join(cmd) + "\n")
     proc = subprocess.run(cmd)
@@ -240,7 +304,7 @@ def main(argv=None):
 
     ns = ap.parse_args(argv)
     if ns.cmd == "version":
-        print("Aerolite 0.2.0 (aero) — fast AOT + official Lua 5.3.6 standard mode")
+        print("Aerolite 0.3.0 (aero) — fast AOT + official Lua 5.3.6 standard mode + C modules")
         return 0
     if ns.cmd in ("cpp", "infer"):
         with open(ns.file, "r", encoding="utf-8") as f:

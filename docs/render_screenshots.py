@@ -20,6 +20,7 @@ def render(name, title, lines, width=1480, font_size=25):
     d.text((width // 2, 23), title, font=ImageFont.truetype(FONT, 20), fill=DIM, anchor="mm")
     y = top + pad
     for ln in lines:
+        ln = ln.expandtabs(2)
         if ln.startswith("$ "):
             d.text((pad, y), "$", font=fb, fill=GREEN)
             d.text((pad + 26, y), ln[2:], font=f, fill=CYAN)
@@ -42,7 +43,7 @@ def render(name, title, lines, width=1480, font_size=25):
         else:
             d.text((pad, y), ln, font=f, fill=FG)
         y += lh
-    d.text((pad, height - 26), "aerolite 0.2.0  ·  captured on this host", font=ImageFont.truetype(FONT, 16), fill=DIM)
+    d.text((pad, height - 26), "aerolite 0.3.0  ·  captured on this host", font=ImageFont.truetype(FONT, 16), fill=DIM)
     path = os.path.join(OUT, name); img.save(path); print(path)
 
 def main():
@@ -52,16 +53,19 @@ def main():
     render("tests.png", "aerolite — regression tests vs Lua 5.3", ["$ python3 tests/run_tests.py"] + tests, width=1500)
     render("benchmarks.png", "aerolite — benchmarks vs LuaJIT 2.1 (5 rounds, median)", ["$ python3 benchmarks/bench.py --rounds 5 --warmup 1"] + bench + ["", "Geometric-mean speedup: 3.54x  ·  all stdout byte-identical to LuaJIT"], width=1700)
     files = [
-        "dist/bin/linux-x86_64/nbody", "dist/bin/linux-x86_64/standard_demo",
+        "dist/bin/linux-x86_64/nbody", "dist/bin/linux-x86_64/standard_demo", "dist/bin/linux-x86_64/aero_testmod.so",
         "dist/bin/linux-aarch64/nbody", "dist/bin/linux-aarch64/standard_demo",
         "dist/bin/windows-x86_64/nbody.exe", "dist/bin/windows-x86_64/standard_demo.exe",
+        "dist/bin/windows-x86_64/lua53.dll", "dist/bin/windows-x86_64/aero_testmod.dll",
     ]
     import subprocess
     raw = subprocess.run(["file", "-b"] + files, capture_output=True, text=True).stdout.strip().splitlines()
     fl = [f"{p.replace('dist/bin/', '')}: {desc.split(', with debug_info')[0]}" for p, desc in zip(files, raw)]
-    render("multiarch.png", "aerolite — prebuilt multi-architecture binaries (fast AOT + standard Lua 5.3.6)", ["$ ./bin/aero version", "Aerolite 0.2.0 (aero) — fast AOT + official Lua 5.3.6 standard mode", "$ file dist/bin/*/nbody* dist/bin/*/standard_demo*"] + fl, width=2450, font_size=20)
+    render("multiarch.png", "aerolite — prebuilt binaries (fast AOT + standard Lua 5.3.6 + C modules)", ["$ ./bin/aero version", "Aerolite 0.3.0 (aero) — fast AOT + official Lua 5.3.6 standard mode + C modules", "$ file dist/bin/*/nbody* dist/bin/*/standard_demo* dist/bin/*/aero_testmod* dist/bin/windows-x86_64/lua53.dll"] + fl, width=2500, font_size=18)
     official = open(os.path.join(ROOT, "docs", "official_suite.log")).read().strip().splitlines()
     render("official_suite.png", "aerolite — official Lua test suite via standard mode (embedded Lua 5.3.6)", ["$ cd lua-5.3.4-tests && /tmp/aero_official"] + official[-16:], width=1600, font_size=22)
+    cmod = open(os.path.join(ROOT, "docs", "cmodule_demo.log")).read().strip().splitlines()
+    render("cmodule.png", "aerolite — native Lua 5.3 C extension module (standard mode)", ["$ ./build/cmod_demo build"] + cmod, width=1500, font_size=24)
 
 if __name__ == "__main__":
     main()

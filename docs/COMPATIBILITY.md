@@ -1,10 +1,10 @@
-# Aerolite 0.2 Compatibility
+# Aerolite 0.3 Compatibility
 
-Aerolite 0.2 has two engines selected with `--mode`:
+Aerolite 0.3 has two engines selected with `--mode`:
 
 | Mode | Engine | Language / library coverage | Purpose |
 |---|---|---|---|
-| `standard` (`--std`) | Official Lua 5.3.6, vendored unmodified and embedded in the executable | **Complete Lua 5.3 language and complete standard library** | Strict standard compliance; full Lua programs |
+| `standard` (`--std`) | Official Lua 5.3.6, vendored unmodified and embedded in the executable | **Complete Lua 5.3 language, complete standard library, and native Lua 5.3 C extension modules on dynamic targets** | Strict standard compliance; full Lua programs |
 | `auto` (default) | Fast AOT when the program fits the fast subset, otherwise official Lua 5.3.6 | Full for fallback programs; fast-subset trade-offs for fast-path programs | Convenience default that keeps benchmark workloads on the fast native path |
 | `fast` | Aerolite native AOT compiler (`compiler/*.py` → C++17) | Performance-oriented Lua 5.3 subset; see fast-mode section below | Benchmarks and numeric/algorithmic kernels ≥2x LuaJIT |
 
@@ -25,10 +25,20 @@ The generated executable embeds the user script as source and links the unmodifi
   - `package`: `config`, `cpath`, `loaded`, `loadlib`, `path`, `preload`, `searchers`, `searchpath`, plus `require`.
   - `debug`: `debug`, `gethook`, `getinfo`, `getlocal`, `getmetatable`, `getregistry`, `getupvalue`, `getuservalue`, `sethook`, `setlocal`, `setmetatable`, `setupvalue`, `setuservalue`, `traceback`, `upvalueid`, `upvaluejoin`.
 - **Runtime behavior:** real incremental/generational GC (`collectgarbage`), weak tables, finalizers (`__gc`), full error messages with `chunk:line:` locations, stack overflow/recursion limits, bytecode dump/load (`string.dump`, `load` mode `"b"`), `load` with custom environment.
+- **C extension modules:** `require`, `package.loadlib`, `package.cpath`, `package.searchers` and `package.loaded` work with standard Lua 5.3 C modules (compiled against `vendor/lua-5.3.6/src`, exporting `luaopen_<name>`). On dynamically linked Linux/macOS executables the embedded Lua C API is exported (`-Wl,-E` / `-Wl,-export_dynamic`); on Windows standard mode builds and links against `lua53.dll` (copied next to the executable, with `lua53.lib` for module builds), matching the official Lua for Windows ABI. Static musl aarch64 executables cannot `dlopen`; fast mode has no Lua C API and `auto` routes `require`/`package` to standard mode. Details and build commands: `docs/C_MODULES.md`.
 - **Argument table convention:** `arg[0]` is the executable path (`argv[0]`), `arg[1..argc-1]` are user arguments, `arg.n = argc`. Unlike the standalone `lua` CLI there is no script-path element, because the script is embedded at build time.
 - **Error reporting:** uncaught compile/runtime errors print `aero: compile error: ...` / `aero: runtime error: ...` to stderr and exit with status 1, matching the general behavior of the fast wrapper.
 
-Validation: the official Lua test suite is published up to 5.3.4 for the 5.3 series. Running it (with `_U=true`, basic/user tests) via a standard-mode executable produced `final OK !!!` across all 24 files (`docs/official_suite.log`). The local regression suite additionally runs full-feature scripts (`tests/cases_std/*.lua`) in both `auto` and `standard` modes against system Lua 5.3.6 stdout/exit status (all 20 checks pass; `docs/test_run.log`).
+Standard-mode host limitations (not language/library gaps):
+
+- No interactive REPL, standalone `lua` CLI flags (`-e`/`-i`/`-l`) or `luac` CLI; the CLI is `aero build/run/cpp/infer/version`. Runtime `load`/`loadfile`/`dofile`/`string.dump` still work.
+- Cannot embed Aerolite as a C library (no exported `liblua`); generated executables export Lua C API symbols only to load C extension modules on dynamic targets.
+- Scripts are embedded at build time; changing the main script requires rebuilding (`dofile`/`loadfile`/`require` can load external Lua files at run time).
+- `arg[0]` is the executable path, with no separate script path; errors print `aero: compile error:` / `aero: runtime error:`.
+- No prebuilt macOS or Windows ARM64 artifacts.
+- Not compatible with LuaJIT-only extensions (`ffi`, `jit`, LuaJIT bytecode/ABI).
+
+Validation: the official Lua test suite is published up to 5.3.4 for the 5.3 series. Running it (with `_U=true`, basic/user tests) via a standard-mode executable produced `final OK !!!` across all 24 files (`docs/official_suite.log`). The local regression suite additionally runs full-feature scripts (`tests/cases_std/*.lua`) and a native C module test (`tests/cases_cmodule/cmodule.lua`) in both `auto` and `standard` modes against system Lua 5.3.6 stdout/exit status (all **22/22** checks pass; `docs/test_run.log`).
 
 ## Auto mode boundaries
 

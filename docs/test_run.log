@@ -18,5 +18,7 @@ PASS [auto] tests/cases_std/stdlib.lua
 PASS [standard] tests/cases_std/auto_fallback.lua
 PASS [standard] tests/cases_std/platform.lua
 PASS [standard] tests/cases_std/stdlib.lua
+PASS [auto] tests/cases_cmodule/cmodule.lua
+PASS [standard] tests/cases_cmodule/cmodule.lua
 
-20/20 passed
+22/22 passed

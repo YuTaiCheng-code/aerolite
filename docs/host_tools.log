@@ -1,0 +1,28 @@
+$ ./bin/aero version
+Aerolite 0.4.0 (aero) — fast AOT + official Lua 5.3.6 standard mode + C modules + host tools/SDK
+$ ./bin/aero lua -e 'print("lua cli", 21*2)'
+lua cli	42
+$ printf 'print("repl", 6*7)\n' | ./bin/aero lua
+repl	42
+$ ./bin/aero luac -o /tmp/aero_host_t.luac /tmp/aero_host_t.lua && ./bin/aero lua /tmp/aero_host_t.luac
+from luac	42
+$ qemu-aarch64 -L /usr/aarch64-linux-gnu dist/bin/linux-aarch64-gnu/aero-lua -e 'print("arm64 lua", 21*2)'
+arm64 lua	42
+$ qemu-aarch64 -L /usr/aarch64-linux-gnu dist/bin/linux-aarch64-gnu/cmodule_demo dist/bin/linux-aarch64-gnu | tail -2
+tbl	41
+ver	Lua 5.3
+$ WINEDEBUG=-all WINEPREFIX=/home/user/.wine_aero wine64 dist/bin/windows-x86_64/aero-lua.exe -e 'print("win lua", 21*2)'
+win lua	42
+$ WINEDEBUG=-all WINEPREFIX=/home/user/.wine_aero wine64 dist/bin/windows-x86_64/cmodule_demo.exe <win-dir> | tail -2
+tbl	41
+ver	Lua 5.3
+$ file dist/bin/macos-aarch64/standard_demo dist/bin/windows-aarch64/standard_demo.exe
+dist/bin/macos-aarch64/standard_demo:       Mach-O 64-bit arm64 executable, flags:<NOUNDEFS|DYLDLINK|TWOLEVEL|NO_REEXPORTED_DYLIBS|PIE>
+dist/bin/windows-aarch64/standard_demo.exe: PE32+ executable (console) Aarch64, for MS Windows
+$ ls dist/sdk
+linux-aarch64-gnu
+linux-x86_64
+macos-aarch64
+macos-x86_64
+windows-aarch64
+windows-x86_64

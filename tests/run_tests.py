@@ -59,13 +59,11 @@ def main():
     ext = ".dll" if sys.platform.startswith("win") else ".so"
     if cc and os.path.exists(cmod_src) and os.path.exists(cmod_case):
         cmod = os.path.join(tmp, "aero_testmod" + ext)
-        if sys.platform == "darwin":
-            cc_cmd = [cc, "-dynamiclib", "-undefined", "dynamic_lookup"]
-        elif sys.platform.startswith("win"):
-            cc_cmd = [cc, "-shared"]
-        else:
-            cc_cmd = [cc, "-shared", "-fPIC"]
-        cc_cmd += ["-I", os.path.join(ROOT, "vendor", "lua-5.3.6", "src"), cmod_src, "-o", cmod]
+        # Build via the new `aero build-module` command (on Windows this
+        # links against the generated lua53.lib and copies lua53.dll).
+        cc_cmd = [sys.executable, "-m", "compiler.cli", "build-module", cmod_src, "-o", cmod]
+        if cc:
+            cc_cmd += ["--cc", cc]
         cp = subprocess.run(cc_cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if cp.returncode != 0:
             print(f"FAIL [cmodule] build error: {cp.stderr[-500:]}")

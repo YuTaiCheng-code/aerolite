@@ -7,7 +7,7 @@ Aerolite is a Lua 5.3 implementation with two execution engines behind one CLI:
 
 `auto` (default) tries the fast AOT path first and automatically switches to the embedded official Lua 5.3.6 engine when the source fails fast parsing or uses features outside the fast subset. Use `--mode standard` when strict Lua 5.3 semantics are required in every case (the fast path intentionally makes documented trade-offs such as arena allocation without GC and relaxed floating-point association).
 
-> Status: **0.3.0** — complete Lua 5.3.6 standard mode + full standard library, auto fallback, native C extension modules (Lua 5.3 ABI) in standard mode, and the 0.1 native fast path retained. See [Compatibility](docs/COMPATIBILITY.md) and [C extension modules](docs/C_MODULES.md).
+> Status: **0.4.0** — complete Lua 5.3.6 standard mode + full standard library, auto fallback, native Lua 5.3 C extension modules (now with a built-in module compiler, dynamic aarch64 GNU/Linux, macOS and Windows ARM64 builds), standalone `lua`/`luac` CLIs and an embeddable Lua 5.3.6 SDK, plus the 0.1 native fast path. See [Compatibility](docs/COMPATIBILITY.md), [C extension modules](docs/C_MODULES.md) and [host tools/SDK](docs/HOST_TOOLS.md).
 
 ## Quick start
 
@@ -22,6 +22,11 @@ cd aerolite
 ./bin/aero build benchmarks/lua/nbody.lua -o nbody --mode fast
 ./bin/aero cpp examples/hello.lua | head                 # inspect fast-mode generated C++
 ./bin/aero infer benchmarks/lua/nbody.lua                # print inferred signatures
+./bin/aero build-module mod.c -o mod.so                  # compile a Lua 5.3 C module
+./bin/aero lua -e 'print(1+2)'                           # official Lua 5.3.6 CLI (-e/-l/-i/REPL)
+./bin/aero lua                                            # interactive REPL
+./bin/aero luac -o out.luac script.lua                   # bytecode compiler
+./bin/aero sdk -o lua53-sdk                              # headers + liblua53 for embedding
 ```
 
 Requirements for building from source: Python 3.9+, a C++17 compiler (`g++` or `zig c++`). The compiler driver is plain Python; generated executables are self-contained native binaries and do not need Python or a Lua installation at run time.
@@ -36,6 +41,10 @@ In `standard` mode the first build compiles the bundled Lua 5.3.6 C sources into
 | `aero run FILE [args...]` | Compile to a temporary executable and run it |
 | `aero cpp FILE` | Print fast-mode generated C++17 to stdout (or standard wrapper with `--mode standard`) |
 | `aero infer FILE` | Print inferred function signatures and locals (fast front end) |
+| `aero build-module FILE.c -o OUT` (alias `module`) | Compile a Lua 5.3 C extension module (`.so`/`.dll`); `--cc`, `--target` for cross builds; on Windows links/imports `lua53.lib` and copies `lua53.dll` + `lua53.lib` next to the module |
+| `aero lua [args...]` | Build-cached official Lua 5.3.6 CLI: REPL, `-e`, `-l`, `-i`, scripts |
+| `aero luac [args...]` | Build-cached official Lua 5.3.6 bytecode compiler |
+| `aero sdk -o DIR` | Install Lua 5.3.6 headers + embeddable `liblua53` (`.so`/`.dylib` + `.a`, or `lua53.dll` + `lua53.lib` on Windows) |
 | `aero version` | Print version |
 
 Useful `build` / `run` options:
@@ -58,11 +67,11 @@ Set `AERO_CC` to choose a default C++ compiler command.
 `--mode standard` compiles the user script into a C++ wrapper that creates a Lua state, opens all official libraries (`luaL_openlibs`), sets the global `arg` table, loads the embedded source via `luaL_loadbufferx(..., "t")` and calls `lua_pcall`. The executable embeds the Lua VM and libraries, so it is standalone.
 
 - Source: official Lua 5.3.6 release tarball (`https://www.lua.org/ftp/lua-5.3.6.tar.gz`), unmodified under `vendor/lua-5.3.6/` with its MIT license.
-- C extension modules: `require`, `package.loadlib`, `package.cpath` and `package.searchers` work with standard Lua 5.3 ABI modules. Dynamic Linux/macOS executables export the full embedded Lua C API (`-Wl,-E` / `-Wl,-export_dynamic`). Windows standard executables link against a generated `lua53.dll` (copied next to the `.exe`, together with `lua53.lib` for building modules) and expose the standard `lua53.dll` module ABI. Static musl aarch64 binaries cannot `dlopen`. Fast mode has no Lua C API; `auto` routes `require`/`package` programs to standard mode. See [docs/C_MODULES.md](docs/C_MODULES.md).
+- C extension modules: `require`, `package.loadlib`, `package.cpath` and `package.searchers` work with standard Lua 5.3 ABI modules on dynamic Linux (x86-64 and aarch64-gnu), macOS (x86-64/arm64) and Windows (x86-64/ARM64, via `lua53.dll`). Dynamic Linux/macOS executables export the full embedded Lua C API (Linux uses `-Wl,-E`; Mach-O executables export global symbols by default). Windows standard executables link against a generated `lua53.dll` (copied next to the `.exe`, together with `lua53.lib` for building modules) and expose the standard `lua53.dll` module ABI. `aero build-module` compiles modules directly; `aero sdk` installs headers and an embeddable runtime. Static musl aarch64 binaries still cannot `dlopen` (use the dynamic `linux-aarch64-gnu` prebuilt or target). Fast mode has no Lua C API; `auto` routes `require`/`package` programs to standard mode. See [docs/C_MODULES.md](docs/C_MODULES.md).
 - Language: everything in the Lua 5.3 reference manual — integers/floats, metatables and all metamethods, closures/upvalues, varargs, tail calls, `goto`/labels, coroutines, full Lua pattern matching, `load`/`loadfile`/`dofile`, bytecode dump/load, GC, weak tables, `__gc` finalizers, full error messages and stack traces.
 - Standard library: complete `basic`, `coroutine`, `table`, `io`, `os`, `string`, `math`, `utf8`, `debug` and `package` libraries, including `require` module loading via `package.path`/`package.cpath`, `string.pack`/`unpack`/`packsize`, `table.move`, `math.random`, `io.lines`, file seeking/reading, `os.date`/`os.time`/`os.rename`/`os.remove`/`os.tmpname`, `debug.getinfo`/`getlocal`/`getupvalue`/`traceback`, etc.
 - `arg` convention for generated executables: `arg[0]` is the executable path, `arg[1..n]` are user arguments, and `arg.n = n` (same as fast mode; a standalone compiled script has no separate script path argument).
-- Cross-compilation with Zig works for `x86_64-linux-gnu`, `aarch64-linux-musl` and `x86_64-windows-gnu`.
+- Cross-compilation with Zig works for `x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-linux-musl`, `x86_64-windows-gnu`, `aarch64-windows-gnu`, `aarch64-macos` and `x86_64-macos` (fast-mode cross builds should pass `--no-openmp`; standard mode needs no OpenMP).
 
 The official Lua test suite is bootstrapped by `tests` only on the official `lua` host; Aerolite's standard mode wraps the exact same unmodified sources. We ran the published Lua 5.3.4 test suite (the closest official suite for the 5.3 series) through a standard-mode executable: all 24 test files completed with `final OK !!!` (see `docs/official_suite.log`).
 
@@ -118,9 +127,10 @@ benchmarks/        Benchmark sources, bench.py harness, RESULTS.md, results.json
 tests/             Regression cases, standard-mode full-Lua cases, runner
 examples/          Small example programs
 bin/aero           Launcher script for the Python CLI
-dist/bin/          Prebuilt multi-architecture executables (fast + standard + C module demos)
+dist/bin/          Prebuilt multi-architecture executables (fast + standard + C module demos + lua/luac)
+dist/sdk/          Headers + embeddable liblua53 per platform
 dist/*.7z          Release archive
-docs/              Design, compatibility, C module guide, official suite log, screenshots
+docs/              Design, compatibility, C module + host tools guides, official suite log, screenshots
 ```
 
 ## Screenshots
@@ -135,13 +145,21 @@ docs/              Design, compatibility, C module guide, official suite log, sc
 
 ![Native C extension module demo](docs/screenshots/cmodule.png)
 
+![Host tools, REPL, luac and C modules](docs/screenshots/host_tools.png)
+
 ## Prebuilt binaries
 
-`dist/bin/` ships, for three targets, the five benchmarks plus `hello` built with the fast AOT engine, and `standard_demo` built with the complete standard Lua 5.3.6 engine:
+`dist/bin/` ships prebuilt fast benchmarks/`hello` plus standard-mode demos, module builds, `aero-lua`/`aero-luac` and SDKs:
 
-- `dist/bin/linux-x86_64/` — dynamically linked ELF x86-64; `standard_demo` exports the Lua 5.3 C API and `aero_testmod.so` is a ready-to-`require` demo module
-- `dist/bin/linux-aarch64/` — statically linked ELF aarch64 (musl); standalone binaries, no `dlopen`
-- `dist/bin/windows-x86_64/` — PE32+ x86-64 `.exe`; `standard_demo.exe` requires the companion `lua53.dll` (shipped) and `lua53.lib` enables building modules; `aero_testmod.dll` is a demo module
+- `dist/bin/linux-x86_64/` — dynamic ELF x86-64: fast benchmarks, `hello`, `standard_demo`, `cmodule_demo`, `aero_testmod.so`, `aero-lua`, `aero-luac`
+- `dist/bin/linux-aarch64/` — legacy static musl ELF aarch64 (fast benchmarks + static `standard_demo`; no `dlopen`)
+- `dist/bin/linux-aarch64-gnu/` — dynamic glibc ELF aarch64 (C modules supported): `standard_demo`, `cmodule_demo`, `aero_testmod.so`, `aero-lua`, `aero-luac`; verified under `qemu-aarch64 -L /usr/aarch64-linux-gnu`
+- `dist/bin/windows-x86_64/` — PE32+ x86-64: fast benchmarks, `hello.exe`, `standard_demo.exe`, `cmodule_demo.exe`, `aero_testmod.dll`, `aero-lua.exe`, `aero-luac.exe`, plus `lua53.dll`/`lua53.lib`
+- `dist/bin/windows-aarch64/` — PE32+ ARM64: standard-mode tools, module and DLLs (`lua53.dll`, `aero_testmod.dll`, `aero-lua.exe`, `aero-luac.exe`); cross-built and structurally verified, not executed on physical ARM64 Windows
+- `dist/bin/macos-aarch64/` and `dist/bin/macos-x86_64/` — Mach-O: `standard_demo`, `cmodule_demo`, `aero_testmod.so`, `aero-lua`, `aero-luac` (cross-built with Zig, export tables verified; not executed on macOS here)
+- `dist/sdk/<platform>/` — headers + embeddable `liblua53` for each target (`include/`, `lib/liblua53.so|.dylib|.a` or `lua53.dll|lua53.lib`)
+
+C-module compatibility is Lua 5.3 ABI only; Lua 5.1/5.4 and LuaJIT-only extensions/FFI remain out of scope (see docs/C_MODULES.md). Fast-mode binaries stay free of `lua_State`/C API and are performance-focused.
 
 Cross builds use `zig c++` 0.17.1 via `aero build --cc zig --target ... --no-openmp` (fast) or `--mode standard` (no OpenMP needed); benchmark numbers above were measured with native `g++ -march=native` builds. Rebuild natively:
 

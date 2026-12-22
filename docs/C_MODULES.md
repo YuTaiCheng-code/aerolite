@@ -1,32 +1,45 @@
 # C extension modules in Aerolite
 
-Aerolite 0.3.0 supports native Lua 5.3 C extension modules in **standard mode** (and in `auto` mode after fallback) on dynamic targets. Generated executables expose the standard Lua 5.3 C API through the official embedded runtime; modules are loaded with `require`, `package.loadlib`, `package.cpath`, and `package.searchers` exactly as in reference Lua 5.3.6.
+Aerolite 0.4.0 supports native Lua 5.3 C extension modules in **standard mode** (and in `auto` mode after fallback) on dynamic targets. Generated executables expose the official embedded Lua 5.3.6 runtime; modules load through `require`, `package.loadlib`, `package.cpath`, and `package.searchers` exactly as in reference Lua 5.3.6. Modules can also be compiled directly with `aero build-module` (alias `aero module`).
 
 ## Support matrix
 
-| Target | Standard-mode host | C modules (`require`/`loadlib`) |
-|---|---|---|
-| Linux x86-64, glibc (`g++` native or `zig cc -target x86_64-linux-gnu`) | dynamically linked ELF | **supported** (Lua API exported via `-Wl,-E`) |
-| macOS (native/clang, dynamic) | dynamic Mach-O | supported (Lua API exported via `-Wl,-export_dynamic`) |
-| Windows x86-64 (MinGW/Zig `x86_64-windows-gnu`) | `*.exe` + `lua53.dll` + `lua53.lib` | supported via standard `lua53.dll` ABI; keep `lua53.dll` beside the executable |
-| Linux aarch64 (`zig cc -target aarch64-linux-musl`) | static musl ELF | not supported: static musl has no dynamic loader (`dlopen` unavailable) |
-| Fast AOT mode (`--mode fast`) | native C++ runtime | not supported: no `lua_State`/Lua C API; `auto` falls back to standard for `require`/`package` |
+| Target | Standard-mode host | C modules (`require`/`loadlib`) | Module build |
+|---|---|---|---|
+| Linux x86-64, glibc (`g++` native or `zig cc -target x86_64-linux-gnu`) | dynamically linked ELF, exports Lua API via `-Wl,-E` | **supported** | `aero build-module mod.c -o mod.so` |
+| Linux aarch64, glibc (`zig cc -target aarch64-linux-gnu`) | dynamic ELF, `-Wl,-E`; prebuilt in `dist/bin/linux-aarch64-gnu/` | **supported** (verified under `qemu-aarch64 -L /usr/aarch64-linux-gnu`) | `aero build-module mod.c -o mod.so --cc zig --target aarch64-linux-gnu` |
+| macOS x86-64 / arm64 (native clang or Zig) | dynamic Mach-O; global C API exported by default | **supported** (prebuilt; cross-built here, runtime not executed on macOS) | `aero build-module mod.c -o mod.so --cc zig --target aarch64-macos` |
+| Windows x86-64 (MinGW/Zig `x86_64-windows-gnu`) | `*.exe` + `lua53.dll` + `lua53.lib` | **supported** via standard `lua53.dll` ABI; keep `lua53.dll` beside exe/module; verified under Wine | `aero build-module mod.c -o mod.dll --cc zig --target x86_64-windows-gnu` (copies `lua53.dll`/`lua53.lib`) |
+| Windows ARM64 (`zig cc -target aarch64-windows-gnu`) | PE32+ ARM64, same `lua53.dll` ABI | **supported by build** (cross-built; structurally verified; not executed on ARM64 Windows) | `aero build-module mod.c -o mod.dll --cc zig --target aarch64-windows-gnu` |
+| Linux aarch64 static musl (`aarch64-linux-musl`, legacy `dist/bin/linux-aarch64/`) | static musl ELF | not supported: static musl has no dynamic loader (`dlopen` unavailable) | use dynamic `aarch64-linux-gnu` instead |
+| Fast AOT mode (`--mode fast`) | native C++ runtime | not supported: no `lua_State`/Lua C API; `auto` falls back to standard for `require`/`package` | — |
 
-The module must be compiled against the **Lua 5.3 C API/ABI** (headers in `vendor/lua-5.3.6/src`), for the same OS/architecture and dynamic-linking model. Lua 5.1/5.4 modules and LuaJIT-only extensions are not ABI-compatible.
+The module must target the **Lua 5.3 C API/ABI** (headers in `vendor/lua-5.3.6/src`), for the same OS/architecture and dynamic-linking model. Lua 5.1/5.4 modules and LuaJIT-only extensions/FFI are a different VM ABI and are not binary-compatible with Lua 5.3 (LuaJIT's core C modules use the 5.1 ABI; its `ffi`/`jit` libraries are LuaJIT runtime extensions, not Lua 5.3 modules).
+
+## Build a module with aero
+
+```bash
+# Linux x86-64
+./bin/aero build-module tests/cmodules/aero_testmod.c -o build/cmod/aero_testmod.so
+
+# Cross-compile with Zig (Linux aarch64-gnu / Windows x86-64 / Windows ARM64 / macOS)
+./bin/aero build-module tests/cmodules/aero_testmod.c -o build/cmod/aero_testmod.so \
+  --cc /path/to/zig --target aarch64-linux-gnu
+./bin/aero build-module tests/cmodules/aero_testmod.c -o build/win/aero_testmod.dll \
+  --cc /path/to/zig --target x86_64-windows-gnu
+```
+
+`build-module` compiles `FILE.c` with `-I vendor/lua-5.3.6/src`, builds a shared object (`.so` by default; `-dynamiclib -undefined dynamic_lookup` on macOS), and on Windows links against the generated Lua 5.3 import library and copies `lua53.dll` + `lua53.lib` into the output directory. Zig's per-module `.pdb`/`.lib` junk is cleaned up. Options: `-o/--output`, `--cc`, `--target`, `--O` (default `-O2`), `-v`.
 
 ## Linux x86-64 example
 
-A minimal module (`tests/cmodules/aero_testmod.c` in the repo) exports `luaopen_aero_testmod`:
-
 ```bash
-mkdir -p build/cmod
-gcc -shared -fPIC -I vendor/lua-5.3.6/src tests/cmodules/aero_testmod.c -o build/cmod/aero_testmod.so
-
+./bin/aero build-module tests/cmodules/aero_testmod.c -o build/cmod/aero_testmod.so
 ./bin/aero build tests/cases_cmodule/cmodule.lua -o build/cmod/demo --std
 ./build/cmod/demo build/cmod
 ```
 
-The same test works with `aero run` from a directory containing the module, or with a module path added to `package.cpath` from Lua:
+Or from Lua with a custom module path:
 
 ```lua
 package.cpath = "/path/to/modules/?.so;" .. package.cpath
@@ -34,45 +47,34 @@ local m = require("aero_testmod")
 local loader, err = package.loadlib("/path/to/aero_testmod.so", "luaopen_aero_testmod")
 ```
 
-Why it works: `_build_standard` links dynamically linked Linux executables with `-Wl,-E` (equivalent to `-rdynamic`), exporting the embedded Lua C API symbols (`lua_*`, `luaL_*`, `luaopen_*`). A module built as a normal Lua extension leaves those symbols undefined; `dlopen` resolves them from the host executable. `nm -D` on a native standard-mode binary shows ~146 exported `lua*` functions.
+Why it works: dynamic Linux standard executables link with `-Wl,-E` (equivalent to `-rdynamic`), exporting the embedded Lua C API symbols (`lua_*`, `luaL_*`, `luaopen_*`); the module leaves those undefined and `dlopen` resolves them from the host. `nm -D` on a native standard-mode binary shows the exported API. On macOS (Mach-O) executables export global symbols by default (292 `_lua*` globals verified in the prebuilt aarch64/x86-64 binaries); no `-export_dynamic` linker flag is needed (and Zig's Mach-O linker rejects it).
 
-## Windows x86-64 example (Zig cross build)
+## Windows x86-64 / ARM64 example
 
-On Windows, official Lua uses a shared `lua53.dll`. Aerolite now builds the same ABI:
+On Windows, official Lua uses a shared `lua53.dll`. Aerolite builds the same ABI:
 
-- Lua C sources are compiled with `-DLUA_BUILD_AS_DLL` into `lua53.dll` (exports the Lua 5.3 API) and its import library `lua53.lib`.
-- The generated wrapper executable links against `lua53.lib` and imports `lua53.dll`.
-- `aero build` automatically copies `lua53.dll` and `lua53.lib` next to each standard-mode executable.
+- Lua C sources compile with `-DLUA_BUILD_AS_DLL` into `lua53.dll` (exports the Lua 5.3 public API) and import library `lua53.lib`.
+- Generated standard-mode `.exe` wrappers link `lua53.lib`, import `lua53.dll`, and `aero build` copies `lua53.dll` + `lua53.lib` next to the executable.
+- `aero build-module` links a module DLL against `lua53.lib` and automatically places `lua53.dll` + `lua53.lib` beside the output module; ship `lua53.dll` next to `demo.exe` and modules.
 
 ```bash
-# Standard-mode host + lua53.dll/lua53.lib in build/win/
 ./bin/aero build tests/cases_cmodule/cmodule.lua -o build/win/demo.exe \
   --std --cc /path/to/zig --target x86_64-windows-gnu
-
-# Build a Lua 5.3 C module against the same lua53.dll ABI
-/path/to/zig cc -target x86_64-windows-gnu -shared -DLUA_BUILD_AS_DLL \
-  -I vendor/lua-5.3.6/src \
-  tests/cmodules/aero_testmod.c build/win/lua53.lib \
-  -o build/win/aero_testmod.dll
+./bin/aero build-module tests/cmodules/aero_testmod.c -o build/win/aero_testmod.dll \
+  --cc /path/to/zig --target x86_64-windows-gnu
 ```
 
-Ship `lua53.dll` next to `demo.exe` and the module DLL. Standard Lua 5.3 modules linked against `lua53.dll` use the standard `luaopen_<name>` entry point and load through `require("aero_testmod")` or `package.loadlib(path, "luaopen_aero_testmod")`.
+The same commands with `--target aarch64-windows-gnu` produce ARM64 PE artifacts (`coff-arm64`; verified imports: exe/module import `lua53.dll`, `lua53.dll` is ARM64).
 
-PE verification for the cross-built artifacts: `demo.exe` imports `lua53.dll`; `lua53.dll` exports `lua_pushnumber`, `luaL_newstate`, `lua_setfield`, `luaopen_base`, etc. (148 `lua*` exports); the test module DLL imports `luaL_checknumber`/`lua_pushnumber` from `lua53.dll` and exports `luaopen_aero_testmod`. The Windows x86-64 executables and C module test were also executed on this host under Wine 6.0.3: `standard_demo.exe` and `cmod_demo.exe .` both exited 0, and the C-module test output matched the Linux/`lua5.3` reference after normalizing Windows CRLF line endings. (PE artifacts are still built with Zig/MinGW, not tested on a physical Windows machine.)
+PE verification: `aero_testmod.dll` imports `luaL_checknumber`/`lua_pushnumber` from `lua53.dll` and exports `luaopen_aero_testmod`; `lua53.dll` exports the public API (`lua_pushnumber`, `luaL_newstate`, `lua_setfield`, `luaopen_base`, ...). The x86-64 Windows artifacts were executed under Wine 6.0.3: `standard_demo.exe`, `cmodule_demo.exe`, `aero-lua.exe -e ...`, `aero-luac.exe` (compile + run bytecode) all worked and the C-module output matched Linux/`lua5.3` (modulo CRLF). Windows ARM64 artifacts were cross-linked and inspected with LLVM objdump/nm, not executed on physical Windows.
 
-## Dynamic aarch64 / other targets
+## Dynamic aarch64 / packaged binaries
 
-The prebuilt `linux-aarch64` artifacts are static musl ELFs and intentionally cannot load shared objects. To use C modules on aarch64 Linux, build a glibc dynamic target instead:
-
-```bash
-./bin/aero build app.lua -o app --std --cc zig --target aarch64-linux-gnu
-```
-
-That produces a dynamically linked ELF with `-Wl,-E`; compile modules for `aarch64-linux-gnu` against the same headers.
+`dist/bin/linux-aarch64-gnu/` is the dynamic glibc aarch64 build with C-module support: `standard_demo`, `cmodule_demo`, `aero_testmod.so`, `aero-lua`, `aero-luac`. All were executed under `qemu-aarch64 -L /usr/aarch64-linux-gnu`; `cmodule_demo` loaded the aarch64 `aero_testmod.so` and printed the same results as the x86-64/Lua 5.3 reference. The older `dist/bin/linux-aarch64/` static-musl tree is kept for fully static fast benchmarks and static `standard_demo` — static musl cannot `dlopen`; build a dynamic target (`aarch64-linux-gnu`) when C modules are needed.
 
 ## What the C module test covers
 
-`tests/run_tests.py` builds `tests/cmodules/aero_testmod.c` as a shared library and runs `tests/cases_cmodule/cmodule.lua` in both `auto` and `standard` modes, comparing stdout/exit status against system `lua5.3`:
+`tests/run_tests.py` builds `tests/cmodules/aero_testmod.c` via `aero build-module` and runs `tests/cases_cmodule/cmodule.lua` in both `auto` and `standard` modes, comparing stdout/exit status against system `lua5.3` (requiring reference `lua5.3` to exit 0):
 
 - `package.loadlib(path, "luaopen_aero_testmod")` + direct loader call;
 - `require("aero_testmod")` via `package.cpath`;
@@ -82,9 +84,13 @@ That produces a dynamically linked ELF with `-Wl,-E`; compile modules for `aarch
 - C-raised error propagation through `luaL_error`/`pcall`;
 - `_VERSION` visibility from C.
 
-## Still not supported
+## Host tools and embedding
 
-- Fast-mode (`--mode fast`) C modules / embedding API; no `lua_State` exists on that path.
-- Static target loading: static musl executables cannot `dlopen`; Windows executables need their companion `lua53.dll`.
-- Modules built for other Lua versions or LuaJIT-specific APIs/FFI ABI.
-- Building a C module directly with the `aero` CLI (use `gcc`/`zig cc` as shown; `aero` only builds Lua sources).
+See [HOST_TOOLS.md](HOST_TOOLS.md): `aero lua` (REPL + `-e/-l/-i`), `aero luac`, and `aero sdk` (headers + `liblua53` shared/static library for embedding Lua 5.3.6 in C/C++ programs).
+
+## Remaining limits
+
+- Fast-mode (`--mode fast`) C modules / embedding API: no `lua_State` exists on that path. Use `auto` or `standard`.
+- Static musl executables cannot `dlopen`; use `aarch64-linux-gnu` or `x86_64-linux-gnu` dynamic targets.
+- Lua 5.1/5.4 and LuaJIT-only ABI/extensions (`ffi`, `jit`, LuaJIT bytecode) are not compatible with the Lua 5.3 runtime; they are separate VM ABIs.
+- Windows standard executables and modules using Lua API need companion `lua53.dll` (automatically copied by the CLI and included in release packages).

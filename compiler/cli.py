@@ -75,7 +75,7 @@ def _toolchain(cc, target):
     return parts, cbase, tag, is_linux, is_macos, is_windows
 
 
-def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False, export_dll: bool = False):
+def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False, export_dll: bool = False, pic: bool = False):
     """Compile (once per target) the vendored official Lua 5.3.6 C sources.
     Returns (object files, is_linux, is_macos, is_windows, cache_dir).
     With export_dll=True objects are compiled with LUA_BUILD_AS_DLL so they
@@ -83,7 +83,11 @@ def ensure_lua_objects(cc: str, target: str = None, verbose: bool = False, expor
     parts, cbase, tag, is_linux, is_macos, is_windows = _toolchain(cc, target)
     if export_dll:
         tag += "-dll"
+    if pic and not is_windows:
+        tag += "-pic"
     defines = ["-O2"]
+    if pic and not is_windows:
+        defines.append("-fPIC")
     if export_dll:
         defines.append("-DLUA_BUILD_AS_DLL")
     else:
@@ -179,7 +183,9 @@ def _build_standard(src_path, src, cpp_path, exe_path, opt, verbose, cc, target,
         if not static_elf:
             cmd.append("-Wl,-E")
     elif is_macos:
-        cmd.append("-Wl,-export_dynamic")
+        # Mach-O executables export their global C API symbols by default;
+        # passing -export_dynamic is rejected by Zig's Mach-O linker.
+        pass
     if verbose:
         sys.stderr.write(" ".join(cmd) + "\n")
     proc = subprocess.run(cmd)
@@ -189,6 +195,117 @@ def _build_standard(src_path, src, cpp_path, exe_path, opt, verbose, cc, target,
     if verbose:
         sys.stderr.write(f"aero: built {exe_path} (standard Lua 5.3.6 mode)\n")
     return 0
+
+
+
+def _tool_cache_dir(cc, target):
+    parts, cbase, tag, is_linux, is_macos, is_windows = _toolchain(cc, target)
+    d = os.path.join(_cache_root(), "tools", tag)
+    os.makedirs(d, exist_ok=True)
+    return parts, cbase, tag, is_linux, is_macos, is_windows, d
+
+
+def build_lua_tool(kind="lua", cc=None, target=None, verbose=False):
+    """Build and cache the official Lua 5.3.6 command-line front ends:
+    `lua` (standalone interpreter, -e/-l/-i/REPL) and `luac` (bytecode compiler)."""
+    cc = cc or os.environ.get("AERO_CC") or "gcc"
+    parts, cbase, tag, is_linux, is_macos, is_windows, d = _tool_cache_dir(cc, target)
+    exe = os.path.join(d, ("aero-lua.exe" if kind == "lua" else "aero-luac.exe") if is_windows
+                       else ("aero-lua" if kind == "lua" else "aero-luac"))
+    src = os.path.join(LUA_SRC, "lua.c" if kind == "lua" else "luac.c")
+    try:
+        if is_windows:
+            if kind == "luac":
+                # luac uses internal compiler symbols (luaU_dump, luaP_*) that
+                # are not part of the public lua53.dll export table, so link
+                # the bytecode compiler statically with the Lua objects.
+                objs, _, _, _, _ = ensure_lua_objects(cc, target, verbose)
+                newest = max([os.path.getmtime(src)] + [os.path.getmtime(o) for o in objs])
+                if (not os.path.exists(exe)) or os.path.getmtime(exe) < newest:
+                    cmd = cbase + ["-O2", "-I", LUA_SRC, "-o", exe, src] + objs
+                    if verbose:
+                        sys.stderr.write(" ".join(cmd) + "\n")
+                    proc = subprocess.run(cmd)
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"failed to build {kind} tool")
+                return exe
+            dll, implib = ensure_windows_lua_dll(cc, target, verbose)
+            newest = max(os.path.getmtime(src), os.path.getmtime(dll), os.path.getmtime(implib))
+            if (not os.path.exists(exe)) or os.path.getmtime(exe) < newest:
+                cmd = cbase + ["-O2", "-I", LUA_SRC, "-DLUA_BUILD_AS_DLL",
+                               "-o", exe, src, implib]
+                if verbose:
+                    sys.stderr.write(" ".join(cmd) + "\n")
+                proc = subprocess.run(cmd)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"failed to build {kind} tool")
+            shutil.copy2(dll, os.path.join(d, "lua53.dll"))
+            shutil.copy2(implib, os.path.join(d, "lua53.lib"))
+            return exe
+        objs, is_linux, is_macos, is_windows, _ = ensure_lua_objects(cc, target, verbose)
+        newest = max([os.path.getmtime(src)] + [os.path.getmtime(o) for o in objs])
+        if (not os.path.exists(exe)) or os.path.getmtime(exe) < newest:
+            # lua.c/luac.c need POSIX+dlopen, but not readline (use stdio input
+            # fallback so no external readline dependency is required).
+            defs = ["-O2", "-I", LUA_SRC]
+            if is_linux or is_macos:
+                defs += ["-DLUA_USE_POSIX", "-DLUA_USE_DLOPEN"]
+            cmd = cbase + defs + ["-o", exe, src] + objs + ["-lm"]
+            if is_linux:
+                cmd += ["-ldl"]
+                if not (target and "musl" in target):
+                    cmd.append("-Wl,-E")
+            if verbose:
+                sys.stderr.write(" ".join(cmd) + "\n")
+            proc = subprocess.run(cmd)
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed to build {kind} tool")
+        return exe
+    except Exception as e:
+        raise RuntimeError(str(e))
+
+
+def build_lua_sdk(outdir, cc=None, target=None, verbose=False):
+    """Install headers + liblua53 shared/static library for embedding Lua 5.3.6."""
+    cc = cc or os.environ.get("AERO_CC") or "gcc"
+    parts, cbase, tag, is_linux, is_macos, is_windows, cache = _tool_cache_dir(cc, target)
+    incdir = os.path.join(outdir, "include")
+    libdir = os.path.join(outdir, "lib")
+    os.makedirs(incdir, exist_ok=True)
+    os.makedirs(libdir, exist_ok=True)
+    for h in ("lua.h", "luaconf.h", "lualib.h", "lauxlib.h", "lua.hpp"):
+        shutil.copy2(os.path.join(LUA_SRC, h), os.path.join(incdir, h))
+    try:
+        if is_windows:
+            dll, implib = ensure_windows_lua_dll(cc, target, verbose)
+            shutil.copy2(dll, os.path.join(libdir, "lua53.dll"))
+            shutil.copy2(implib, os.path.join(libdir, "lua53.lib"))
+            return libdir
+        objs, is_linux, is_macos, is_windows, _ = ensure_lua_objects(cc, target, verbose, pic=True)
+        ext = ".dylib" if is_macos else ".so"
+        shared = os.path.join(libdir, "liblua53" + ext)
+        cmd = cbase + ["-shared", "-o", shared] + objs + ["-lm"]
+        if is_linux:
+            cmd += ["-ldl"]
+        if verbose:
+            sys.stderr.write(" ".join(cmd) + "\n")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError("failed to build shared liblua53")
+        # static archive (use zig ar for zig toolchains, system ar otherwise)
+        exe0 = os.path.basename(parts[0])
+        is_zig = exe0 == "zig" or parts[0].endswith("/zig")
+        ar = ([parts[0], "ar"] if is_zig else [shutil.which("ar") or "ar"])
+        static = os.path.join(libdir, "liblua53.a")
+        cmd = ar + ["rcs", static] + objs
+        if verbose:
+            sys.stderr.write(" ".join(cmd) + "\n")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError("failed to build static liblua53.a")
+        return libdir
+    except Exception as e:
+        raise RuntimeError(str(e))
 
 
 def build(src_path: str, out_path: str, emit_cpp: bool = False, verbose: bool = False,
@@ -271,7 +388,82 @@ def build(src_path: str, out_path: str, emit_cpp: bool = False, verbose: bool = 
     return 0
 
 
+def build_cmodule(src_path, out_path=None, cc=None, target=None, opt="-O2", verbose=False):
+    """Compile a Lua 5.3 C extension module (.so/.dll/.bundle) against the
+    bundled Lua 5.3.6 headers. On Windows this links against the generated
+    lua53.lib and places lua53.dll/lua53.lib next to the module."""
+    cc_arg = cc or os.environ.get("AERO_CC") or "gcc"
+    _, cbase, _, is_linux, is_macos, is_windows = _toolchain(cc_arg, target)
+    ext = ".dll" if is_windows else ".so"
+    if out_path is None:
+        out_path = os.path.splitext(os.path.basename(src_path))[0] + ext
+    outdir = os.path.dirname(os.path.abspath(out_path))
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    cmd = cbase + [opt, "-I", LUA_SRC, "-DLUA_BUILD_AS_DLL"] if is_windows else cbase + [opt, "-I", LUA_SRC]
+    if is_windows:
+        try:
+            dll, implib = ensure_windows_lua_dll(cc_arg, target, verbose)
+        except Exception as e:
+            sys.stderr.write(f"aero: {e}\n")
+            return 1
+        cmd += ["-shared", src_path, implib, "-o", out_path]
+        if verbose:
+            sys.stderr.write(" ".join(cmd) + "\n")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            sys.stderr.write("aero: C module compilation failed\n")
+            return proc.returncode
+        shutil.copy2(dll, os.path.join(outdir, "lua53.dll"))
+        shutil.copy2(implib, os.path.join(outdir, "lua53.lib"))
+        # Zig emits a .pdb and an import library for the module itself; neither
+        # is needed to load it, so keep the output directory tidy.
+        for junk in (out_path + ".pdb", os.path.splitext(out_path)[0] + ".pdb",
+                     os.path.splitext(out_path)[0] + ".lib"):
+            try:
+                os.remove(junk)
+            except OSError:
+                pass
+    elif is_macos:
+        cmd += ["-dynamiclib", "-fPIC", "-undefined", "dynamic_lookup", src_path, "-o", out_path]
+        if verbose:
+            sys.stderr.write(" ".join(cmd) + "\n")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            sys.stderr.write("aero: C module compilation failed\n")
+            return proc.returncode
+    else:
+        cmd += ["-shared", "-fPIC", src_path, "-o", out_path]
+        if is_linux:
+            cmd += ["-lm", "-ldl"]
+        if verbose:
+            sys.stderr.write(" ".join(cmd) + "\n")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            sys.stderr.write("aero: C module compilation failed\n")
+            return proc.returncode
+    if verbose:
+        sys.stderr.write(f"aero: built C module {out_path}\n")
+    return 0
+
+
 def main(argv=None):
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] in ("lua", "luac"):
+        kind = raw_args[0]
+        args = raw_args[1:]
+        if args and args[0] == "--":
+            args = args[1:]
+        try:
+            tool = build_lua_tool(kind, cc=os.environ.get("AERO_CC"), target=os.environ.get("AERO_TARGET"), verbose=False)
+        except Exception as e:
+            sys.stderr.write(f"aero: {e}\n")
+            return 1
+        try:
+            return subprocess.call([tool] + args)
+        except OSError as e:
+            sys.stderr.write(f"aero: cannot execute {tool} on this host ({e}); cross-compiled tools must be run on their target OS/arch (use wine64/qemu-user for emulation)\n")
+            return 1
     ap = argparse.ArgumentParser(prog="aero", description="Aerolite: AOT Lua compiler with full Lua 5.3 standard mode")
     sub = ap.add_subparsers(dest="cmd")
     b = sub.add_parser("build", help="compile a Lua file to a native executable")
@@ -300,11 +492,31 @@ def main(argv=None):
     p.add_argument("--mode", choices=["auto", "fast", "standard"], default="fast")
     q = sub.add_parser("infer", help="print inferred function signatures")
     q.add_argument("file")
+    m = sub.add_parser("build-module", aliases=["module"], help="compile a Lua 5.3 C extension module (.so/.dll)")
+    m.add_argument("file")
+    m.add_argument("-o", "--output", default=None, help="output shared library (default: <stem>.so/.dll)")
+    m.add_argument("--cc", default=None, help="C compiler command (use 'zig' for cross builds)")
+    m.add_argument("--target", default=None, help="zig target triple, e.g. x86_64-windows-gnu, aarch64-linux-gnu")
+    m.add_argument("--O", default="-O2")
+    m.add_argument("-v", "--verbose", action="store_true")
+    lp = sub.add_parser("lua", help="run the official Lua 5.3.6 CLI: REPL, -e/-l/-i, scripts")
+    lp.add_argument("args", nargs=argparse.REMAINDER)
+    lp.add_argument("--cc", default=None)
+    lp.add_argument("--target", default=None)
+    lc = sub.add_parser("luac", help="run the official Lua 5.3.6 bytecode compiler")
+    lc.add_argument("args", nargs=argparse.REMAINDER)
+    lc.add_argument("--cc", default=None)
+    lc.add_argument("--target", default=None)
+    sd = sub.add_parser("sdk", help="install Lua 5.3.6 headers and embeddable liblua53")
+    sd.add_argument("-o", "--output", default="lua53-sdk")
+    sd.add_argument("--cc", default=None)
+    sd.add_argument("--target", default=None)
+    sd.add_argument("-v", "--verbose", action="store_true")
     sub.add_parser("version")
 
     ns = ap.parse_args(argv)
     if ns.cmd == "version":
-        print("Aerolite 0.3.0 (aero) — fast AOT + official Lua 5.3.6 standard mode + C modules")
+        print("Aerolite 0.4.0 (aero) — fast AOT + official Lua 5.3.6 standard mode + C modules + host tools/SDK")
         return 0
     if ns.cmd in ("cpp", "infer"):
         with open(ns.file, "r", encoding="utf-8") as f:
@@ -326,6 +538,32 @@ def main(argv=None):
                 for s in fn.locals:
                     if s.kind in ("local", "loop"):
                         print(f"    {s.name}:{s.ty} captured={s.captured}")
+        return 0
+    if ns.cmd in ("build-module", "module"):
+        return build_cmodule(ns.file, ns.output, cc=ns.cc, target=ns.target, opt=ns.O, verbose=ns.verbose)
+    if ns.cmd in ("lua", "luac"):
+        args = list(ns.args)
+        if args and args[0] == "--":
+            args = args[1:]
+        try:
+            tool = build_lua_tool(ns.cmd, cc=ns.cc, target=ns.target, verbose=False)
+        except Exception as e:
+            sys.stderr.write(f"aero: {e}\n")
+            return 1
+        try:
+            return subprocess.call([tool] + args)
+        except OSError as e:
+            sys.stderr.write(f"aero: cannot execute {tool} on this host ({e})\n")
+            return 1
+    if ns.cmd == "sdk":
+        try:
+            libdir = build_lua_sdk(ns.output, cc=ns.cc, target=ns.target, verbose=ns.verbose)
+        except Exception as e:
+            sys.stderr.write(f"aero: {e}\n")
+            return 1
+        print(f"Aerolite Lua 5.3.6 SDK written to {os.path.abspath(ns.output)}")
+        print(f"  headers: {os.path.join(os.path.abspath(ns.output), 'include')}")
+        print(f"  libs:    {os.path.abspath(libdir)}")
         return 0
     if ns.cmd == "build":
         mode = "standard" if ns.std else ns.mode

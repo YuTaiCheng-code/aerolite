@@ -2,13 +2,20 @@
 
 ## Goal and two-engine architecture
 
-Aerolite 0.3 provides complete Lua 5.3.6 compatibility (including C extension modules on dynamic targets) and a performance-oriented native compiler behind one CLI:
+Aerolite 0.4 provides complete Lua 5.3.6 compatibility (including C extension modules on dynamic targets), the standalone Lua 5.3.6 host tools/embeddable SDK, and a performance-oriented native compiler behind one CLI:
 
 - **Fast AOT engine (`--mode fast`)** targets numeric/algorithmic Lua workloads where ahead-of-time specialization can beat LuaJIT's trace JIT. It is a whole-program compiler (Python front end → C++17) rather than a bytecode VM, specializing on inferred types, table shapes, call graph, and loop structure. Its supported subset and trade-offs are documented in `COMPATIBILITY.md`.
-- **Standard engine (`--mode standard`)** compiles unmodified official Lua 5.3.6 source (`vendor/lua-5.3.6/`) into every executable together with the embedded user script. `compiler/stdgen.py` generates a small C++ wrapper (create state → `luaL_openlibs` → install `arg` → `luaL_loadbufferx` → `lua_pcall`). This supplies the complete language and standard library, real GC, coroutines, patterns, modules, debug library, and reference error behavior. On dynamic Linux/macOS targets the wrapper is linked with `-Wl,-E` / `-Wl,-export_dynamic` so `require`/`package.loadlib` C modules resolve `lua_*`/`luaL_*` from the host executable. On Windows the Lua C objects are compiled with `-DLUA_BUILD_AS_DLL` into a cached `lua53.dll` plus `lua53.lib`; the wrapper links against the import library and `aero build` copies both next to the output executable, giving third-party Lua 5.3 modules the standard `lua53.dll` ABI.
+- **Standard engine (`--mode standard`)** compiles unmodified official Lua 5.3.6 source (`vendor/lua-5.3.6/`) into every executable together with the embedded user script. `compiler/stdgen.py` generates a small C++ wrapper (create state → `luaL_openlibs` → install `arg` → `luaL_loadbufferx` → `lua_pcall`). This supplies the complete language and standard library, real GC, coroutines, patterns, modules, debug library, and reference error behavior. On dynamic Linux targets the wrapper is linked with `-Wl,-E` so `require`/`package.loadlib` C modules resolve `lua_*`/`luaL_*` from the host executable; macOS Mach-O executables export global symbols by default. On Windows the Lua C objects are compiled with `-DLUA_BUILD_AS_DLL` into a cached `lua53.dll` plus `lua53.lib`; the wrapper links against the import library and `aero build` copies both next to the output executable, giving third-party Lua 5.3 modules the standard `lua53.dll` ABI.
 - **`auto` mode (default)** tries the fast front end and compatibility scan (`stdgen.fast_mode_compatible`) first; if the program fails fast compilation or references a global/library path outside the fast subset, it builds with the standard engine instead. `aero build -v` reports which path was taken and why.
 
 The rest of this document describes the fast AOT engine and runtime; the standard path simply links `vendor/lua-5.3.6/src` C objects (cached under `.build_cache/lua53/<compiler-target>/`) and the generated wrapper.
+
+## 0.4 host tooling additions
+
+- `compiler/cli.py` also builds and caches the official `lua.c` interpreter (`aero lua`: REPL, `-e/-l/-i`) and `luac.c` bytecode compiler (`aero luac`). On Windows `luac.exe` is linked statically (it needs internal symbols not exported by `lua53.dll`), while `lua.exe` uses `lua53.dll`.
+- `aero build-module` compiles Lua 5.3 C extension modules against the vendored headers: ELF `.so`, Mach-O `.so` (`-dynamiclib -undefined dynamic_lookup`), or Windows `.dll` linked against generated `lua53.lib` with `lua53.dll`/`lua53.lib` copied beside it.
+- `aero sdk -o DIR` installs headers and `liblua53` (`-fPIC` `.so`/`.dylib` + `.a` archive, or `lua53.dll`+`lua53.lib`) for embedding Lua 5.3.6 in C/C++ hosts. Prebuilt per-platform SDKs live in `dist/sdk/`.
+- New prebuilt targets: dynamic `linux-aarch64-gnu` (verified under QEMU with C modules), `windows-aarch64`, `macos-aarch64`, `macos-x86_64`; the legacy static-musl `linux-aarch64` tree is retained for fully static fast binaries/`standard_demo`.
 
 ## Pipeline
 
